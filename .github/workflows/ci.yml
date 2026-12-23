@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test-core-and-pdf:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run sanitization guard
+        run: python3 scripts/check_sanitized.py
+
+      - name: Smoke test core-only install (zero third-party runtime deps)
+        run: |
+          python -m venv .venv-core
+          .venv-core/bin/python -m pip install --upgrade pip
+          .venv-core/bin/python -m pip install .
+          .venv-core/bin/litkit --help
+          .venv-core/bin/litkit doctor --json
+
+      - name: Install litkit[pdf,dev] and run full test suite
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[pdf,dev]"
+          pytest -v

@@ -1,0 +1,53 @@
+# litkit configuration (~/.config/litkit/config.toml)
+# Precedence: CLI flags > environment variables > config.toml > built-in defaults.
+
+[shelf]
+# Central local Paper Reading Shelf directory (`LITKIT_SHELF_DIR`)
+dir = "~/PaperLibrary"
+port = 18900
+categories = [
+  "Methods & Theory",
+  "Systems & Engineering",
+  "AI & Machine Learning",
+  "Biology & Medicine",
+  "Reviews & Surveys",
+  "General",
+]
+# Optional local folders of Markdown notes scanned for matching DOI / arXiv / paper_id links
+related_notes_dirs = []
+
+[search]
+# Optional contact emails for polite API pools (or set UNPAYWALL_EMAIL / NCBI_EMAIL / OPENALEX_MAILTO)
+unpaywall_email = ""
+ncbi_email = ""
+openalex_mailto = ""
+
+[network]
+# Leave blank to inherit standard HTTP_PROXY / HTTPS_PROXY environment variables
+proxy = ""
+timeout_seconds = 30.0
+download_timeout_seconds = 120.0
+
+[llm]
+# Primary backend: any OpenAI-compatible HTTP endpoint (OpenAI, DeepSeek, Ollama, vLLM, LiteLLM, etc.)
+# Environment variables OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL take precedence.
+base_url = ""
+model = ""
+# Prefer setting OPENAI_API_KEY in your shell/keychain instead of storing secrets in config.toml.
+api_key = ""
+# Optional secondary local CLI agent hook ("" | "claude" | "codex" | "agy" | "/path/to/cli")
+cli_engine = ""
+timeout_seconds = 60.0
+
+[translate]
+cache_path = "~/.cache/litkit/translate.sqlite"
+workers = 4
+
+[ablesci]
+# Layer 1 opt-in: disabled by default. Enable via `litkit auth ablesci --enable --accept-terms`.
+# Layer 2 per-batch approval (`litkit ablesci approve`) is still required before executing any queue.
+# Never store ABLESCI_COOKIE here; pass it via environment variable or use browser session mode.
+enabled = false
+runner = "auto"
+terms_accepted_at = ""
+browser_session = "litkit-ablesci"

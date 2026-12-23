@@ -1,0 +1,175 @@
+# litkit
+
+[![CI](https://github.com/PiaoyangGuohai1/litkit/actions/workflows/ci.yml/badge.svg)](https://github.com/PiaoyangGuohai1/litkit/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+English | [简体中文](README.zh-CN.md)
+
+**`litkit`** is a modular, local-first scientific literature toolkit for researchers and AI coding agents. It unifies literature search, open-access retrieval, project catalog management, PDF/JATS-XML parsing, incremental bilingual translation, and a self-contained local Paper Reading Shelf into **one Python 3.12+ package** with a **zero-dependency stdlib core**, optional `[pdf]` extras, a **Thin Agent Skill**, and a **Lean 7-Tool MCP Server**.
+
+---
+
+## Why litkit?
+
+Every stage works **completely standalone** or **chained end-to-end** via `litkit ingest`:
+
+```mermaid
+flowchart LR
+    S1["Stage 1: Search<br/>PubMed · OpenAlex · EPMC · S2<br/>cite · iCite · Unpaywall · BibTeX/RIS"]
+    S2["Stage 2: Fetch & Catalog<br/>PMC XML · OA PDF · Supplements<br/>litkit lib · 2-Layer Ablesci Queue"]
+    S3["Stage 3: Parse<br/>JATS XML → MD (stdlib)<br/>PDF → MD & Lossless HTML ([pdf])"]
+    S4["Stage 4: Translate<br/>Incremental EN↔ZH Blocks<br/>SQLite SHA-256 Cache · OpenAI API"]
+    S5["Stage 5: Reading Shelf<br/>INDEX.tsv · SQLite FTS5 · Local UI<br/>Zotero 4-Color Highlights · Notes"]
+
+    S1 --> S2 --> S3 --> S4 --> S5
+    I["litkit ingest &lt;target&gt; --until fetch|md|html|shelf"] -. chains any prefix .-> S2
+    M["litkit mcp (7 Atomic Tools)"] -. agent interface .-> S5
+```
+
+- **Zero-dependency stdlib core (`dependencies = []`)**: Search, fetch, catalog management (`litkit lib`), JATS XML parsing, SQLite-cached translation, Paper Shelf FTS5/server, and the stdio MCP server all run on Python 3.12 stdlib alone.
+- **Optional `[pdf]` tier (`pymupdf`, `pillow`)**: Add high-fidelity native PDF-to-Markdown (TeX CMEX font repair, column-aware reading order, line-number removal, table extraction) and lossless bitmap / vector SVG extraction into interactive HTML.
+- **OpenAI-compatible LLM + 100% Offline Fallback**: Configure any OpenAI-compatible endpoint (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`) or optional local CLI hook; everything degrades gracefully offline.
+- **Two-Layer Ablesci Safety Model**: Disabled by default (`[ablesci] enabled = false`). Agents can only queue unresolved DOIs; spending credits requires both explicit user account opt-in (Layer 1) and explicit per-batch human approval (Layer 2).
+
+---
+
+## Platform & Install Tier Matrix
+
+| Tier | Install Command | Dependencies | Capabilities Included |
+|---|---|---|---|
+| **Core (Stdlib)** | `uv tool install litkit` | `[]` (Python >=3.12 stdlib only) | Search, OA/XML fetch, supplements, `litkit lib`, Ablesci workflow, `xml-to-md`, `translate`, `shelf`, `notes`, `mcp` |
+| **Full (`[pdf]`)** | `uv tool install 'litkit[pdf]'` | `pymupdf>=1.25`, `pillow>=11.0` | Everything in Core **plus** PDF `to-md`, PDF `to-html` (lossless figures + SVG), and PDF `ingest` |
+
+Tested on **macOS** and **Linux** (Python 3.12+).
+
+---
+
+## Quick Start
+
+### 1. Install
+
+```bash
+# Recommended: full install with PDF parsing & lossless HTML figures
+uv tool install 'litkit[pdf]'
+
+# Or core-only (zero third-party Python dependencies)
+uv tool install litkit
+```
+
+### 2. Initialize & Verify
+
+```bash
+litkit init              # Creates ~/.config/litkit/config.toml (0600) and ~/PaperLibrary
+litkit doctor            # Verifies Python, [pdf] extras, downloaders, LLM, shelf & Ablesci
+```
+
+### 3. Run Standalone Stages or End-to-End `ingest`
+
+```bash
+# Stage 1: Search PubMed or OpenAlex
+litkit search "optimal transport single cell" --max 5
+litkit openalex-search "flow matching generative design" --max 5
+
+# Stage 2: Fetch PMC XML / OA PDF / batch pipeline
+litkit fetch PMC7092803 --outdir ./papers
+litkit oa-fetch 10.1038/s41586-020-2649-2 --outdir ./papers --pdf
+litkit pipeline 10.1038/s41586-020-2649-2 PMC7092803 --outdir ./batch
+
+# Stage 3: Parse local PDF or JATS XML
+litkit to-md paper.pdf -o draft.md
+litkit xml-to-md fulltext.xml -o draft.md
+litkit to-html paper.pdf --no-open
+
+# Stage 4: Incremental block-level EN<->ZH Markdown translation (SQLite cached)
+litkit translate draft.md --suffix .zh.md
+
+# Stage 5: Local Paper Reading Shelf & Highlights Export
+litkit shelf                         # Launches local shelf UI (default http://127.0.0.1:18900)
+litkit shelf --search "transport"    # SQLite FTS5 query across metadata & notes
+litkit notes MyPaper_2025            # Export highlights, figure boxes & margin notes to Markdown
+
+# One-shot chained pipeline (stop at any stage with --until)
+litkit ingest paper.pdf --until md
+litkit ingest paper.pdf --until html --no-translate
+litkit ingest paper.pdf --until shelf --remark "Core baseline method" --no-open
+```
+
+---
+
+## Configuration (4-Layer Precedence)
+
+Configuration resolves in strict order (highest to lowest):
+
+1. **CLI flags** (e.g., `--shelf-dir`, `--model`, `--enable-ablesci`)
+2. **Environment variables** (`LITKIT_CONFIG`, `LITKIT_SHELF_DIR`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `UNPAYWALL_EMAIL`, `NCBI_API_KEY`, `OPENALEX_API_KEY`, `HTTP_PROXY` / `HTTPS_PROXY`, `ABLESCI_COOKIE`)
+3. **User config file** (`~/.config/litkit/config.toml`, automatically written with mode `0600`)
+4. **Built-in defaults** (`shelf.dir = "~/PaperLibrary"`, `ablesci.enabled = false`, offline-safe)
+
+See [`examples/config.example.toml`](examples/config.example.toml) for a complete template.
+
+---
+
+## Two-Layer Ablesci Authorization Model
+
+`litkit` treats Ablesci (`https://www.ablesci.com`) strictly as an **opt-in** fallback for paywalled DOIs:
+
+1. **Layer 1 — Account Opt-in (`litkit auth ablesci`)**
+   - Disabled by default (`[ablesci] enabled = false`). Users outside China or without an Ablesci account experience zero prompts or friction.
+   - Enable explicitly with your own account:
+     ```bash
+     litkit auth ablesci --enable --accept-terms --runner auto
+     ```
+   - Supports two auth modes: (1) interactive browser session (no passwords stored) or (2) `ABLESCI_COOKIE` environment variable (compatible with Keychain / 1Password / `pass`; **never** written to config files, logs, or queue JSON).
+2. **Layer 2 — Per-Batch Approval (`litkit ablesci approve`)**
+   - `pipeline`, `ingest`, `ablesci queue`, and MCP `litkit_ablesci_queue` ONLY write `ablesci-queue.json` and NEVER submit requests or spend credits.
+   - Execution enforces BOTH Layer 1 and Layer 2:
+     ```bash
+     litkit ablesci approve --queue ./ablesci/ablesci-queue.json --approved-by "Your Name"
+     litkit ablesci execute --queue ./ablesci/ablesci-queue.json --outdir ./ablesci/files
+     ```
+   - Downloaded PDFs pass cascading transfer (`cloudget` → `aria2c` → built-in `urllib`) and strict integrity verification (`%PDF-`, `%%EOF`, page count, and title match) before `ablesci accept`.
+
+---
+
+## Lean 7-Tool MCP Server & Agent Skill
+
+### Agent Skill
+
+```bash
+npx skills add PiaoyangGuohai1/litkit
+```
+
+Or paste [`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md) into any AI assistant (Claude Code, Codex, Antigravity, Cursor, OpenCode) to automate installation and verification.
+
+### MCP Server (`litkit mcp` / `litkit-mcp`)
+
+Add `litkit` to any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "litkit": {
+      "command": "litkit",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+| # | Tool Name | Purpose |
+|---|---|---|
+| 1 | `litkit_search` | Query PubMed, OpenAlex, Europe PMC, Semantic Scholar, `cite`, or `icite` |
+| 2 | `litkit_fetch` | Retrieve PMC XML, OA PDF, legal access links, or supplementary files |
+| 3 | `litkit_to_md` | Convert a local PDF or JATS XML file to clean Markdown |
+| 4 | `litkit_ingest` | Single-paper pipeline (`fetch` → `md` → `html` → `shelf`) with `--until` control |
+| 5 | `litkit_shelf_search` | SQLite FTS5 full-text search across shelf metadata, tags, one-liner, and notes |
+| 6 | `litkit_read_notes` | Export highlights, figure boxes, margin comments & AI Q&A from a paper ID or HTML |
+| 7 | `litkit_ablesci_queue` | Create or inspect a pending Ablesci queue JSON (**strictly read/queue-only**; cannot spend credits) |
+
+---
+
+## Compliance & License
+
+- `litkit` queries documented public scholarly APIs (NCBI E-utilities, OpenAlex, Crossref, Europe PMC, Semantic Scholar, Unpaywall, NIH iCite) and never bypasses CAPTCHAs, paywalls, or anti-bot challenges.
+- Released under the [MIT License](LICENSE).
