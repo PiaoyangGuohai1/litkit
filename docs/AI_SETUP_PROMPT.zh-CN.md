@@ -6,10 +6,13 @@
 请帮我在本机安装并配置开源文献工作流工具 `litkit`，按以下步骤执行：
 
 1. 检查本机 `uv` 与 Python 3.12+ 环境：
-   - 推荐完整安装（含 PDF 解析与无损原图 HTML）：
-     uv tool install 'litkit[pdf]'
-   - 若在国内网络访问 PyPI 较慢，可加镜像参数：
-     uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple 'litkit[pdf]'
+   - 推荐完整安装（含 PDF 解析与无损原图 HTML；请务必通过 GitHub 直链或本地克隆安装，避免与 PyPI 同名无关包冲突）：
+     uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
+   - 仅安装纯标准库核心（零第三方依赖）：
+     uv tool install git+https://github.com/PiaoyangGuohai1/litkit
+   - 若在国内网络下载 `[pdf]` 依赖较慢，可加镜像参数：
+     uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
+   - 若已克隆到本地目录，也可运行 `uv tool install ".[pdf]"` 或 `uv tool install .`。
 
 2. 初始化配置并运行体检：
    litkit init

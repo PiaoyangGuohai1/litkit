@@ -98,3 +98,26 @@ def test_auth_ablesci_never_stores_cookie(tmp_path: Path, monkeypatch, capsys) -
     # Doctor reports cookie_env_set without exposing value
     doc = run_doctor(config_path=cfg_path, env=os.environ)
     assert "SUPER_SECRET_COOKIE_12345" not in json.dumps(doc)
+
+
+def test_pdf_install_hint_uses_github_direct_reference(tmp_path: Path, monkeypatch) -> None:
+    import importlib.util
+    import pytest
+    from litkit.parse import MissingPdfDependencyError, require_pymupdf
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name in {"pymupdf", "PIL"} else object())
+    doc = run_doctor(config_path=tmp_path / "missing.toml", env={}, home=tmp_path)
+    hint = doc["checks"]["pdf_extras"]["install_hint"]
+    assert hint == 'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
+
+    real_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pymupdf":
+            raise ImportError("simulated missing pymupdf")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    with pytest.raises(MissingPdfDependencyError) as exc_info:
+        require_pymupdf()
+    assert "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit" in str(exc_info.value)

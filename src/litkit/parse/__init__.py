@@ -19,7 +19,8 @@ def require_pymupdf() -> Any:
         import pymupdf  # type: ignore[import-not-found]
     except ImportError as exc:
         raise MissingPdfDependencyError(
-            "PyMuPDF is required for PDF parsing. Install PDF extras: uv tool install 'litkit[pdf]'"
+            "PyMuPDF is required for PDF parsing. Install PDF extras: "
+            'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
         ) from exc
     return pymupdf
 

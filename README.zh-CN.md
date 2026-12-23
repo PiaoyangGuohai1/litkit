@@ -25,16 +25,21 @@
 ## 快速安装
 
 ```bash
-# 推荐：完整安装（含 PDF 解析与无损原图 HTML）
-uv tool install 'litkit[pdf]'
+# 推荐：完整安装（含 PDF 解析与无损原图 HTML，通过 GitHub 直装）
+uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
 
 # 或仅安装纯标准库核心（零第三方 Python 依赖）
-uv tool install litkit
+uv tool install git+https://github.com/PiaoyangGuohai1/litkit
+
+# 或从本地克隆目录安装
+uv tool install ".[pdf]"   # 纯核心：uv tool install .
 ```
 
-> **中国大陆网络加速提示**：若访问官方 PyPI 较慢，可在命令行显式指定清华镜像（未硬编码进 `pyproject.toml`）：
+> **注意**：PyPI 上已有同名无关包，请始终使用上面的 GitHub 直链或本地克隆安装。
+>
+> **中国大陆网络加速提示**：若下载 `[pdf]` 依赖（PyMuPDF / Pillow）较慢，可在命令行显式指定清华镜像（未硬编码进 `pyproject.toml`）：
 > ```bash
-> uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple 'litkit[pdf]'
+> uv tool install --index-url https://pypi.tuna.tsinghua.edu.cn/simple "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
 > ```
 
 ### 初始化与环境体检

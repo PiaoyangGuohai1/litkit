@@ -623,7 +623,11 @@ def run_doctor(
             "pymupdf": pymupdf_ok,
             "pillow": pillow_ok,
             "ready": pymupdf_ok and pillow_ok,
-            "install_hint": "" if (pymupdf_ok and pillow_ok) else "uv tool install 'litkit[pdf]'",
+            "install_hint": (
+                ""
+                if (pymupdf_ok and pillow_ok)
+                else 'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
+            ),
         },
         "downloaders": {
             "cloudget": bool(shutil.which("cloudget")),

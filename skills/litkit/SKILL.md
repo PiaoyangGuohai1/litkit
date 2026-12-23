@@ -31,7 +31,8 @@ npx skills add PiaoyangGuohai1/litkit
    ```
 3. If `pdf_extras.ready` is `false` and the task needs `to-md` or PDF `to-html`, instruct the user to install PDF extras:
    ```bash
-   uv tool install 'litkit[pdf]'
+   uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
+   # Or from a local clone: uv tool install ".[pdf]"
    ```
 
 ## Stage Routing Table (Run Only the Minimum Stage Needed)

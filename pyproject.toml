@@ -58,5 +58,6 @@ litkit-mcp = "litkit.mcp_server:main"
 packages = ["src/litkit"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"

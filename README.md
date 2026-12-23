@@ -38,8 +38,8 @@ flowchart LR
 
 | Tier | Install Command | Dependencies | Capabilities Included |
 |---|---|---|---|
-| **Core (Stdlib)** | `uv tool install litkit` | `[]` (Python >=3.12 stdlib only) | Search, OA/XML fetch, supplements, `litkit lib`, Ablesci workflow, `xml-to-md`, `translate`, `shelf`, `notes`, `mcp` |
-| **Full (`[pdf]`)** | `uv tool install 'litkit[pdf]'` | `pymupdf>=1.25`, `pillow>=11.0` | Everything in Core **plus** PDF `to-md`, PDF `to-html` (lossless figures + SVG), and PDF `ingest` |
+| **Core (Stdlib)** | `uv tool install git+https://github.com/PiaoyangGuohai1/litkit` | `[]` (Python >=3.12 stdlib only) | Search, OA/XML fetch, supplements, `litkit lib`, Ablesci workflow, `xml-to-md`, `translate`, `shelf`, `notes`, `mcp` |
+| **Full (`[pdf]`)** | `uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"` | `pymupdf>=1.25`, `pillow>=11.0` | Everything in Core **plus** PDF `to-md`, PDF `to-html` (lossless figures + SVG), and PDF `ingest` |
 
 Tested on **macOS** and **Linux** (Python 3.12+).
 
@@ -50,12 +50,17 @@ Tested on **macOS** and **Linux** (Python 3.12+).
 ### 1. Install
 
 ```bash
-# Recommended: full install with PDF parsing & lossless HTML figures
-uv tool install 'litkit[pdf]'
+# Recommended: full install with PDF parsing & lossless HTML figures (from GitHub)
+uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
 
 # Or core-only (zero third-party Python dependencies)
-uv tool install litkit
+uv tool install git+https://github.com/PiaoyangGuohai1/litkit
+
+# Or from a local clone
+uv tool install ".[pdf]"   # or: uv tool install .
 ```
+
+> **Note**: Install via the GitHub URL (or a local clone) rather than a bare PyPI name, since `litkit` on PyPI refers to an unrelated package.
 
 ### 2. Initialize & Verify
 

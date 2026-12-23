@@ -6,9 +6,9 @@ Copy and paste the prompt below into Claude Code, Codex, Antigravity, Cursor, or
 Please install and configure `litkit` on this machine by following these steps cleanly:
 
 1. Check whether `uv` and Python 3.12+ are available.
-   - Install `litkit` with PDF extras:
-     uv tool install 'litkit[pdf]'
-   - (If I only want the zero-dependency stdlib core, install `uv tool install litkit` instead.)
+   - Install `litkit` with PDF extras from GitHub (always use the GitHub URL or a local clone rather than the bare PyPI package name, as PyPI has an unrelated package named `litkit`):
+     uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
+   - (If I only want the zero-dependency stdlib core, install `uv tool install git+https://github.com/PiaoyangGuohai1/litkit` instead; from a local clone use `uv tool install ".[pdf]"` or `uv tool install .`.)
 
 2. Initialize configuration and run diagnostics:
    litkit init
