@@ -140,6 +140,82 @@ def _merge_meta(entry: dict[str, Any], rec: dict[str, Any]) -> None:
         entry["year"] = str(rec.get("year") or rec.get("pubdate"))
 
 
+def _record_supplement_result(
+    entry: dict[str, Any],
+    sres: dict[str, Any],
+    *,
+    label: str | None = None,
+) -> list[str]:
+    status = sres.get("status", "error")
+    entry["supplement_status"] = f"{status}:{label}" if label else status
+    if status == "error" and sres.get("error"):
+        entry["errors"].append(f"supplements:{sres['error'].get('message') or 'failed'}")
+    return [r["saved_path"] for r in sres.get("records") or [] if r.get("saved_path")]
+
+
+def _fetch_entry_supplements(
+    entry: dict[str, Any],
+    *,
+    supp_dir: Path,
+    download_supplements: bool,
+    authorization_ref: str | None,
+    use_cloudget: bool,
+    timeout: float,
+) -> None:
+    doi = (entry.get("doi") or "").lower()
+    pmcid = entry.get("pmcid")
+
+    if doi.startswith(("10.1038/", "10.1007/", "10.5281/zenodo.")):
+        sres = supplements.discover_supplements(
+            doi, outdir=str(supp_dir), download=download_supplements, use_cloudget=use_cloudget
+        )
+        entry["supplement_paths"] = _record_supplement_result(entry, sres)
+        return
+
+    if pmcid:
+        if not (download_supplements and not (authorization_ref or "").strip()):
+            eres = epmc_supplements.epmc_supplement(
+                pmcid,
+                outdir=str(supp_dir / pmcid),
+                download=download_supplements,
+                authorization_ref=authorization_ref,
+                retries=2,
+                timeout=timeout,
+                use_cloudget=use_cloudget,
+            )
+            last = (eres.get("records") or [{}])[-1]
+            if eres.get("status") == "ok":
+                entry["supplement_status"] = "ok:epmc"
+                entry["supplement_paths"] = [last["validated_path"]] if last.get("validated_path") else []
+                return
+            if not doi.startswith("10.1016/"):
+                detail = (
+                    (eres.get("error") or {}).get("message")
+                    or last.get("failure_reason")
+                    or last.get("detected_type")
+                    or "epmc_failed"
+                )
+                entry["supplement_status"] = f"error:{last.get('detected_type') or 'epmc_failed'}"
+                entry["errors"].append(f"supplements:{detail}")
+                entry["supplement_paths"] = []
+                return
+        elif not doi.startswith("10.1016/"):
+            entry["supplement_status"] = "error:authorization_ref_required"
+            entry["errors"].append("supplements:EPMC supplement download requires --authorization-ref")
+            entry["supplement_paths"] = []
+            return
+
+    if doi.startswith("10.1016/"):
+        sres = supplements.discover_supplements(
+            doi, outdir=str(supp_dir), download=download_supplements, use_cloudget=use_cloudget
+        )
+        entry["supplement_paths"] = _record_supplement_result(entry, sres, label="elsevier_oa")
+        return
+
+    entry["supplement_status"] = "no_supported_channel"
+    entry["supplement_paths"] = []
+
+
 def _write_worklist(path: Path, entries: list[dict[str, Any]]) -> None:
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
@@ -174,15 +250,6 @@ def run_pipeline(
     """Run XML -> OA PDF -> arXiv direct -> access-discover -> supplements -> pending Ablesci queue + manual worklist."""
     if not entries:
         return http.make_result(status="empty", records=[], database="litkit pipeline")
-    if with_supplements and download_supplements and not (authorization_ref or "").strip():
-        return http.make_result(
-            status="error",
-            error=http.make_error(
-                "INVALID_ARGUMENT",
-                "--authorization-ref is required when downloading EPMC supplements",
-            ),
-            database="litkit pipeline",
-        )
 
     root = Path(outdir).resolve()
     xml_dir = root / "xml"
@@ -192,8 +259,18 @@ def run_pipeline(
     ablesci_dir = root / "ablesci"
     root.mkdir(parents=True, exist_ok=True)
 
-    # 1. PMC XML
+    # 1. PMC XML (batch-resolve DOI -> PMCID/PMID first when xml_first is enabled)
     if xml_first:
+        doi_only = [
+            e for e in entries if e.get("doi") and not e.get("pmcid") and not e.get("pmid") and not e.get("arxiv")
+        ]
+        if doi_only:
+            resolved_ids = openalex.resolve_work_ids([str(e["doi"]) for e in doi_only])
+            for entry in doi_only:
+                meta = resolved_ids.get(str(entry["doi"]).lower())
+                if meta:
+                    _merge_meta(entry, meta)
+
         xml_targets = [e for e in entries if e.get("pmcid") or e.get("pmid")]
         for chunk in _chunks(xml_targets, 5):
             req_ids = [e.get("pmcid") or e["pmid"] for e in chunk]
@@ -286,53 +363,14 @@ def run_pipeline(
     # 4. Optional supplements
     if with_supplements:
         for entry in entries:
-            doi = (entry.get("doi") or "").lower()
-            pmcid = entry.get("pmcid")
-            tried_supp = False
-            supp_paths: list[str] = []
-
-            if doi.startswith(("10.1038/", "10.1007/", "10.5281/zenodo.")):
-                tried_supp = True
-                sres = supplements.discover_supplements(
-                    doi, outdir=str(supp_dir), download=download_supplements, use_cloudget=use_cloudget
-                )
-                entry["supplement_status"] = sres.get("status", "error")
-                supp_paths.extend(r["saved_path"] for r in sres.get("records") or [] if r.get("saved_path"))
-            elif pmcid:
-                tried_supp = True
-                eres = epmc_supplements.epmc_supplement(
-                    pmcid,
-                    outdir=str(supp_dir / pmcid),
-                    download=download_supplements,
-                    authorization_ref=authorization_ref,
-                    retries=2,
-                    timeout=timeout,
-                    use_cloudget=use_cloudget,
-                )
-                last = (eres.get("records") or [{}])[-1]
-                if eres.get("status") == "ok":
-                    entry["supplement_status"] = "ok:epmc"
-                    if last.get("validated_path"):
-                        supp_paths.append(last["validated_path"])
-                elif doi.startswith("10.1016/"):
-                    sres = supplements.discover_supplements(
-                        doi, outdir=str(supp_dir), download=download_supplements, use_cloudget=use_cloudget
-                    )
-                    entry["supplement_status"] = f"{sres.get('status', 'error')}:elsevier_oa"
-                    supp_paths.extend(r["saved_path"] for r in sres.get("records") or [] if r.get("saved_path"))
-                else:
-                    entry["supplement_status"] = f"error:{last.get('detected_type') or 'epmc_failed'}"
-            elif doi.startswith("10.1016/"):
-                tried_supp = True
-                sres = supplements.discover_supplements(
-                    doi, outdir=str(supp_dir), download=download_supplements, use_cloudget=use_cloudget
-                )
-                entry["supplement_status"] = f"{sres.get('status', 'error')}:elsevier_oa"
-                supp_paths.extend(r["saved_path"] for r in sres.get("records") or [] if r.get("saved_path"))
-
-            if not tried_supp:
-                entry["supplement_status"] = "no_supported_channel"
-            entry["supplement_paths"] = supp_paths
+            _fetch_entry_supplements(
+                entry,
+                supp_dir=supp_dir,
+                download_supplements=download_supplements,
+                authorization_ref=authorization_ref,
+                use_cloudget=use_cloudget,
+                timeout=timeout,
+            )
 
     # 5. Route unresolved paywalled DOIs into pending-approval Ablesci queue (NEVER auto-executes)
     unresolved = [e for e in entries if e["fulltext_status"] != "ok"]

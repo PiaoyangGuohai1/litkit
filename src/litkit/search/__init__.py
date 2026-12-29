@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from .discover import (
+import sys
+
+from .. import discover
+from ..discover import (
     COLLECT_SOURCES,
     cite,
     collect,
@@ -37,3 +40,5 @@ __all__ = [
     "to_ris",
     "unpaywall",
 ]
+
+sys.modules[f"{__name__}.discover"] = discover

@@ -11,26 +11,34 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from . import __version__
-from .config import load_config, run_doctor, update_ablesci_config, write_starter_config
-from .fetch import (
+if not __package__:
+    # Older scripts launch this file directly.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from litkit import __version__
+from litkit.config import describe, load_config, run_doctor, update_ablesci_config, write_starter_config
+from litkit.fetch import (
     ablesci as ablesci_mod,
     access,
     batch_pipeline,
     epmc_supplements,
     supplements,
 )
-from .fetch.lib import cli as lib_cli
-from .parse import (
+from litkit.lib import cli as lib_cli
+from litkit.mcp_server import PROFILES, serve_mcp_stdio
+from litkit.parse import (
     MissingPdfDependencyError,
     build_and_ingest_paper_html,
     build_paper_html,
     convert_pdf_to_md,
     convert_xml_file,
 )
-from .pipeline import VALID_UNTIL, ingest_target
-from .search import discover, openalex, pubmed
-from .shelf.store import (
+from litkit.pipeline import VALID_UNTIL, ingest_target
+from litkit.search import discover, openalex, pubmed
+from litkit.search.queries import query_stdin
+from litkit.shelf.evidence import export_evidence
+from litkit.shelf.paper_notes import write_evidence
+from litkit.shelf.store import (
     check_and_repair_shelf,
     ensure_shelf_layout,
     ensure_shelf_server,
@@ -38,11 +46,33 @@ from .shelf.store import (
     list_shelf_papers,
     serve_paper_shelf,
 )
-from .translate.translator import translate_markdown_file
+from litkit.translate.translator import translate_markdown_file
 
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _result(data: dict[str, Any]) -> int:
+    _print_json(data)
+    return 0 if data.get("status") in ("ok", "empty") else 2
+
+
+def _fetch(args: argparse.Namespace) -> int:
+    options = {"outdir": args.outdir, "download_pdf": args.pdf}
+    if args.cmd == "fetch":
+        result = pubmed.fetch(args.ids, **options)
+        field, expected = "has_body", True
+    elif args.cmd == "oa-fetch":
+        result = openalex.oa_fetch(args.ids, **options)
+        field, expected = "pdf_status", "downloaded"
+    else:
+        result = access.discover_access(args.ids, sources=args.source, **options)
+        field, expected = "download_status", "downloaded"
+    if args.fallback_queue_dir:
+        unresolved = [item for item in result.get("records", []) if item.get(field) != expected]
+        result["fallback_queue"] = ablesci_mod.create_queue(unresolved, outdir=args.fallback_queue_dir)
+    return _result(result)
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -163,10 +193,16 @@ def _cmd_ablesci(args: argparse.Namespace) -> int:
     if sub == "execute":
         cfg = load_config()
         runner_choice = args.runner or cfg.ablesci.runner or "auto"
+        if runner_choice == "command" and not args.browser_command:
+            return _result({"status": "error", "error": {"code": "INVALID_ARGUMENT", "message": "--command is required"}})
         runner = ablesci_mod.select_runner(
             runner_choice,
             browser_command=args.browser_command,
             session=args.session or cfg.ablesci.browser_session,
+            profile=args.profile,
+            channel=args.channel,
+            file_server=args.file_server,
+            connections=args.connections,
             poll_seconds=args.poll_seconds,
             max_wait_seconds=args.max_wait_seconds,
             use_cloudget=not args.no_cloudget,
@@ -189,6 +225,10 @@ def _cmd_ablesci(args: argparse.Namespace) -> int:
         runner = ablesci_mod.select_runner(
             args.runner or cfg.ablesci.runner or "auto",
             session=args.session or cfg.ablesci.browser_session,
+            profile=args.profile,
+            channel=args.channel,
+            file_server=args.file_server,
+            connections=args.connections,
             use_cloudget=not args.no_cloudget,
         )
         res = ablesci_mod.collect_uploaded(
@@ -206,6 +246,7 @@ def _cmd_ablesci(args: argparse.Namespace) -> int:
         runner = ablesci_mod.select_runner(
             args.runner or cfg.ablesci.runner or "auto",
             session=args.session or cfg.ablesci.browser_session,
+            profile=args.profile,
         )
         res = ablesci_mod.accept_queue(
             args.queue,
@@ -316,6 +357,13 @@ def _cmd_shelf(args: argparse.Namespace) -> int:
 
 def _cmd_notes(args: argparse.Namespace) -> int:
     cfg = load_config(shelf_dir=args.shelf_dir)
+    if args.format == "evidence-v1" or (args.format is None and args.out and args.out.lower().endswith(".json")):
+        evidence = export_evidence(args.target, shelf_dir=cfg.shelf.dir, config=cfg)
+        if args.out:
+            write_evidence(evidence, args.target, cfg.shelf.dir, args.out)
+        if args.json or not args.out:
+            _print_json(evidence)
+        return 0
     res = export_notes_for_target(args.target, shelf_dir=cfg.shelf.dir, config=cfg)
     if not res.get("ok"):
         print(res.get("error", "Notes not found"), file=sys.stderr)
@@ -336,6 +384,23 @@ def _cmd_notes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _identifiers(parser: argparse.ArgumentParser, name: str = "ids", *, single: bool = False) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(name, nargs="?" if single else "*", default=argparse.SUPPRESS)
+    if single:
+        group.add_argument("--id", dest=name, default=argparse.SUPPRESS)
+        if name == "pmcid":
+            group.add_argument("--pmcid", dest=name, default=argparse.SUPPRESS)
+    else:
+        group.add_argument("--id", dest=name, action="extend", nargs="+", default=argparse.SUPPRESS)
+
+
+def _terms(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("query", nargs="*", default=argparse.SUPPRESS)
+    group.add_argument("--query", dest="query", nargs=1, default=argparse.SUPPRESS)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="litkit",
@@ -345,6 +410,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
 
     # Setup & Diagnostics
+    info = sub.add_parser("describe", help="Show installed release and capabilities without reading settings")
+    info.add_argument("--json", action="store_true")
     p_init = sub.add_parser("init", help="Initialize ~/.config/litkit/config.toml (0600) and local shelf")
     p_init.add_argument("--shelf-dir", default=None, help="Paper library directory (default: ~/PaperLibrary)")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config.toml")
@@ -366,42 +433,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_ab.add_argument("--json", action="store_true")
 
     # Stage 1: Search & Metadata
-    p_srch = sub.add_parser("search", help="Search PubMed (NCBI E-utilities)")
-    p_srch.add_argument("query", nargs="+")
-    p_srch.add_argument("--max", "-n", type=int, default=10)
-
-    p_oa = sub.add_parser("openalex-search", help="Search OpenAlex works")
-    p_oa.add_argument("query", nargs="+")
-    p_oa.add_argument("--max", "-n", type=int, default=10)
+    for command, source in (("search", "pubmed"), ("openalex-search", "openalex")):
+        search = sub.add_parser(command, help=f"Search {source}")
+        search.set_defaults(source=source)
+        search.add_argument("terms", nargs="*")
+        search.add_argument("--query")
+        search.add_argument("--max", "-n", "--page-size", type=int)
+        search.add_argument("--json-stdin", action="store_true", help="Read query and optional limit from JSON")
 
     p_epmc = sub.add_parser("europepmc-search", help="Search Europe PMC")
-    p_epmc.add_argument("query", nargs="+")
-    p_epmc.add_argument("--max", "-n", type=int, default=10)
+    _terms(p_epmc)
+    p_epmc.add_argument("--max", "-n", "--page-size", type=int, default=10)
 
     p_s2 = sub.add_parser("semantic-scholar-search", help="Search Semantic Scholar")
-    p_s2.add_argument("query", nargs="+")
-    p_s2.add_argument("--max", "-n", type=int, default=10)
+    _terms(p_s2)
+    p_s2.add_argument("--max", "-n", "--page-size", type=int, default=10)
 
     p_cite = sub.add_parser("cite", help="Fetch PubMed references or citing papers")
-    p_cite.add_argument("pmid")
-    p_cite.add_argument("--kind", choices=["refs", "cited-by"], default="refs")
+    _identifiers(p_cite, "pmid", single=True)
+    p_cite.add_argument("--kind", choices=["refs", "cited-by", "citedby", "similar"], default="refs")
     p_cite.add_argument("--limit", type=int, default=20)
 
     p_icite = sub.add_parser("icite", help="Fetch NIH iCite citation metrics")
-    p_icite.add_argument("pmids", nargs="+")
+    _identifiers(p_icite, "pmids")
 
     p_upw = sub.add_parser("unpaywall", help="Query Unpaywall OA status by DOI (requires UNPAYWALL_EMAIL)")
-    p_upw.add_argument("dois", nargs="+")
+    _identifiers(p_upw, "dois")
 
     p_exp = sub.add_parser("export", help="Export RIS or BibTeX citations")
-    p_exp.add_argument("ids", nargs="+")
-    p_exp.add_argument("--format", "-f", choices=["ris", "bibtex"], default="bibtex")
+    export_ids = p_exp.add_mutually_exclusive_group(required=True)
+    export_ids.add_argument("ids", nargs="*", default=argparse.SUPPRESS)
+    export_ids.add_argument("--id", dest="legacy_ids", action="extend", nargs="+")
+    p_exp.add_argument("--format", "-f", choices=["ris", "bibtex"])
+    p_exp.add_argument("--raw", action="store_true", help="Print only the reference text with --id")
     p_exp.add_argument("--out", "-o", default=None)
 
     p_col = sub.add_parser("collect", help="Multi-source search -> Zotero-compatible manifest v1")
-    p_col.add_argument("query", nargs="+")
+    _terms(p_col)
     p_col.add_argument("--limit", type=int, default=10)
-    p_col.add_argument("--sources", default="pubmed,openalex,europepmc")
+    sources = p_col.add_mutually_exclusive_group()
+    sources.add_argument("--sources", default="pubmed,openalex,europepmc")
+    sources.add_argument("--source", action="append", choices=discover.COLLECT_SOURCES)
+    p_col.add_argument("--max-fulltext", type=int, default=10)
     p_col.add_argument("--year-from", type=int, default=None)
     p_col.add_argument("--year-to", type=int, default=None)
     p_col.add_argument("--no-fulltext", action="store_true")
@@ -410,43 +483,58 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Stage 2: Fetch, Batch Pipeline, Lib & Ablesci
     p_fetch = sub.add_parser("fetch", help="Fetch PubMed metadata, PMC JATS XML, and optional OA PDF")
-    p_fetch.add_argument("ids", nargs="+")
+    _identifiers(p_fetch)
     p_fetch.add_argument("--outdir", "-o", default=None)
-    p_fetch.add_argument("--pdf", action="store_true")
+    p_fetch.add_argument("--pdf", "--download-pdf", action="store_true")
 
     p_oaf = sub.add_parser("oa-fetch", help="Fetch OpenAlex metadata and OA PDF")
-    p_oaf.add_argument("ids", nargs="+")
+    _identifiers(p_oaf)
     p_oaf.add_argument("--outdir", "-o", default=None)
-    p_oaf.add_argument("--pdf", action="store_true")
+    p_oaf.add_argument("--pdf", "--download-pdf", action="store_true")
 
     p_acc = sub.add_parser("access-discover", help="Discover legal open-access PDF/landing links (Crossref + OpenAlex)")
-    p_acc.add_argument("ids", nargs="+")
+    _identifiers(p_acc)
     p_acc.add_argument("--outdir", "-o", default=None)
-    p_acc.add_argument("--pdf", action="store_true")
+    p_acc.add_argument("--pdf", "--download-pdf", action="store_true")
+    p_acc.add_argument("--source", action="append", choices=access.ALLOWED_SOURCES)
+    for request in (p_fetch, p_oaf, p_acc):
+        request.add_argument("--fallback-queue-dir", help="Queue unresolved articles for manual approval")
 
     p_sup = sub.add_parser("supplement-discover", help="Discover/download Springer/Nature, Elsevier OA, or Zenodo supplements")
-    p_sup.add_argument("identifier")
+    _identifiers(p_sup, "identifier", single=True)
     p_sup.add_argument("--outdir", "-o", default=None)
     p_sup.add_argument("--download", action="store_true")
-    p_sup.add_argument("--no-cloudget", action="store_true")
+    p_sup.add_argument("--zenodo-doi", action="append", dest="zenodo_dois")
+    p_sup.add_argument("--zenodo-file", action="append", dest="zenodo_files")
+    acceleration = p_sup.add_mutually_exclusive_group()
+    acceleration.add_argument("--cloudget", action="store_true", default=True)
+    acceleration.add_argument("--no-cloudget", action="store_false", dest="cloudget")
 
     p_esup = sub.add_parser("epmc-supplement", help="Audited Europe PMC supplementary ZIP retrieval")
-    p_esup.add_argument("pmcid")
+    _identifiers(p_esup, "pmcid", single=True)
     p_esup.add_argument("--outdir", "-o", required=True)
     p_esup.add_argument("--download", action="store_true")
     p_esup.add_argument("--authorization-ref", default=None)
+    p_esup.add_argument("--timeout", type=float, default=epmc_supplements.DEFAULT_TIMEOUT)
+    p_esup.add_argument("--retries", type=int, default=1)
+    p_esup.add_argument("--backoff-seconds", type=float, default=1)
+    p_esup.add_argument("--use-cloudget", "--cloudget", action="store_true", help="Accelerate ZIP download via cloudget/aria2c if installed")
 
     p_pipe = sub.add_parser("pipeline", help="Multi-channel batch fetch pipeline (XML -> OA PDF -> pending Ablesci queue)")
-    p_pipe.add_argument("ids", nargs="*")
+    inputs = p_pipe.add_mutually_exclusive_group()
+    inputs.add_argument("ids", nargs="*", default=argparse.SUPPRESS)
+    inputs.add_argument("--id", dest="ids", action="extend", nargs="+")
     p_pipe.add_argument("--input", "-i", default=None)
     p_pipe.add_argument("--outdir", "-o", required=True)
     p_pipe.add_argument("--always-pdf", action="store_true")
-    p_pipe.add_argument("--supplements", action="store_true")
+    p_pipe.add_argument("--no-xml", action="store_true")
+    p_pipe.add_argument("--supplements", "--with-supplements", action="store_true")
     p_pipe.add_argument("--download-supplements", action="store_true")
+    p_pipe.add_argument("--authorization-ref", default=None, help="Audit reference required for downloading EPMC supplementary ZIPs")
+    p_pipe.add_argument("--timeout", type=float, default=epmc_supplements.DEFAULT_TIMEOUT)
+    p_pipe.add_argument("--no-cloudget", action="store_true")
 
-    # `litkit lib ...` delegates to `fetch.lib.cli` (using REMAINDER)
-    p_lib = sub.add_parser("lib", help="Project literature library manager (catalog.tsv)")
-    p_lib.add_argument("lib_args", nargs=argparse.REMAINDER)
+    lib_cli.configure_parser(sub.add_parser("lib", help="Project literature library manager (catalog.tsv)"))
 
     # `litkit ablesci ...`
     p_ab = sub.add_parser("ablesci", help="Two-layer authorized Ablesci fallback workflow")
@@ -470,7 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_ex.add_argument("--queue", "-q", required=True)
     p_ab_ex.add_argument("--outdir", "-o", required=True)
     p_ab_ex.add_argument("--runner", default=None, help="auto | cookie | browser | command")
-    p_ab_ex.add_argument("--browser-command", default=None)
+    p_ab_ex.add_argument("--browser-command", "--command", default=None)
     p_ab_ex.add_argument("--session", default=None)
     p_ab_ex.add_argument("--accept", action="store_true")
     p_ab_ex.add_argument("--no-wait", action="store_true")
@@ -493,6 +581,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_ac.add_argument("--runner", default=None)
     p_ab_ac.add_argument("--session", default=None)
     p_ab_ac.add_argument("--enable-ablesci", action="store_true")
+    for action in (p_ab_ex, p_ab_co, p_ab_ac):
+        action.add_argument("--profile")
+    for action in (p_ab_ex, p_ab_co):
+        action.add_argument("--channel", choices=["normal", "highspeed"], default="normal")
+        action.add_argument("--file-server", default="2")
+        action.add_argument("--connections", type=int, default=8)
 
     # Stage 3: Parse
     p_tomd = sub.add_parser("to-md", help="Convert a local PDF to clean Markdown (requires [pdf])")
@@ -541,8 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--shelf-dir", default=None)
     p_sh.add_argument("--json", action="store_true")
 
-    p_notes = sub.add_parser("notes", help="Export highlights, figure boxes, and comments to Markdown")
+    p_notes = sub.add_parser("notes", help="Export highlights, figure boxes, and comments to Markdown or portable JSON")
     p_notes.add_argument("target", help="Shelf paper_id or path to a paper HTML file")
+    p_notes.add_argument("--format", choices=["markdown", "evidence-v1"], help="Markdown by default, portable evidence for .json output")
     p_notes.add_argument("--out", "-o", default=None)
     p_notes.add_argument("--shelf-dir", default=None)
     p_notes.add_argument("--json", action="store_true")
@@ -563,18 +658,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--json", action="store_true")
 
     # Lean 7-Tool MCP Server
-    sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server (7 atomic tools)")
+    server = sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server")
+    server.add_argument("--profile", choices=tuple(PROFILES), default="full")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in {"ablesci-queue", "ablesci-approve", "ablesci-execute", "ablesci-collect", "ablesci-accept"}:
+        argv[:1] = argv[0].split("-", 1)
     args = parser.parse_args(argv)
     if not args.cmd:
         parser.print_help()
         return 0
 
     try:
+        if args.cmd == "describe":
+            info = describe()
+            if args.json:
+                _print_json(info)
+            else:
+                print(info["build_id"], ", ".join(info["capabilities"]))
+            return 0
         if args.cmd == "init":
             return _cmd_init(args)
         if args.cmd == "doctor":
@@ -584,37 +690,42 @@ def main(argv: list[str] | None = None) -> int:
                 return _cmd_auth_ablesci(args)
             print("Usage: litkit auth ablesci [--enable|--disable|--runner auto|cookie|browser|--status]", file=sys.stderr)
             return 2
-        if args.cmd == "search":
-            _print_json(pubmed.search(" ".join(args.query), page_size=args.max))
-            return 0
-        if args.cmd == "openalex-search":
-            _print_json(openalex.openalex_search(" ".join(args.query), page_size=args.max))
-            return 0
+        if args.cmd in ("search", "openalex-search"):
+            if args.json_stdin:
+                if args.terms or args.query is not None or args.max is not None:
+                    parser.error("--json-stdin takes all arguments from stdin")
+                data, code = query_stdin(sys.stdin, args.source, pubmed=pubmed.search, openalex=openalex.openalex_search)
+                _print_json(data)
+                return code
+            if bool(args.terms) == (args.query is not None):
+                parser.error("Use either positional terms or --query")
+            lookup = pubmed.search if args.source == "pubmed" else openalex.openalex_search
+            data = lookup(args.query or " ".join(args.terms), page_size=10 if args.max is None else args.max)
+            _print_json(data)
+            return 2 if args.query is not None and data.get("status") == "error" else 0
         if args.cmd == "europepmc-search":
-            _print_json(discover.europepmc_search(" ".join(args.query), page_size=args.max))
-            return 0
+            return _result(discover.europepmc_search(" ".join(args.query), page_size=args.max))
         if args.cmd == "semantic-scholar-search":
-            _print_json(discover.semantic_scholar_search(" ".join(args.query), page_size=args.max))
-            return 0
+            return _result(discover.semantic_scholar_search(" ".join(args.query), page_size=args.max))
         if args.cmd == "cite":
-            _print_json(discover.cite(args.pmid, kind=args.kind, limit=args.limit))
-            return 0
+            return _result(discover.cite(args.pmid, kind=args.kind.replace("-", ""), limit=args.limit))
         if args.cmd == "icite":
-            _print_json(discover.icite(args.pmids))
-            return 0
+            return _result(discover.icite(args.pmids))
         if args.cmd == "unpaywall":
-            _print_json(discover.unpaywall(args.dois))
-            return 0
+            return _result(discover.unpaywall(args.dois))
         if args.cmd == "export":
-            res = discover.export(args.ids, fmt=args.format)
+            fmt = args.format or ("ris" if args.legacy_ids else "bibtex")
+            res = discover.export(args.legacy_ids or args.ids, fmt=fmt)
             content = res.get("content", "")
             if args.out:
                 Path(args.out).write_text(content, encoding="utf-8")
+            elif args.legacy_ids and not args.raw:
+                _print_json(res)
             else:
                 print(content, end="")
             return 0 if res.get("status") == "ok" else 1
         if args.cmd == "collect":
-            sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+            sources = args.source or [s.strip() for s in args.sources.split(",") if s.strip()]
             res = discover.collect(
                 " ".join(args.query),
                 limit=args.limit,
@@ -622,56 +733,55 @@ def main(argv: list[str] | None = None) -> int:
                 year_from=args.year_from,
                 year_to=args.year_to,
                 fulltext=not args.no_fulltext,
+                max_fulltext=args.max_fulltext,
                 out=args.out,
                 markdown=args.markdown,
             )
             _print_json(res)
             return 0 if res.get("status") == "ok" else 1
-        if args.cmd == "fetch":
-            _print_json(pubmed.fetch(args.ids, outdir=args.outdir, download_pdf=args.pdf))
-            return 0
-        if args.cmd == "oa-fetch":
-            _print_json(openalex.oa_fetch(args.ids, outdir=args.outdir, download_pdf=args.pdf))
-            return 0
-        if args.cmd == "access-discover":
-            _print_json(access.discover_access(args.ids, outdir=args.outdir, download_pdf=args.pdf))
-            return 0
+        if args.cmd in {"fetch", "oa-fetch", "access-discover"}:
+            return _fetch(args)
         if args.cmd == "supplement-discover":
-            _print_json(
-                supplements.discover_supplements(
-                    args.identifier,
-                    outdir=args.outdir,
-                    download=args.download,
-                    use_cloudget=not args.no_cloudget,
-                )
-            )
-            return 0
+            return _result(supplements.discover_supplements(
+                args.identifier,
+                outdir=args.outdir,
+                download=args.download,
+                zenodo_dois=args.zenodo_dois,
+                zenodo_files=args.zenodo_files,
+                use_cloudget=args.cloudget,
+            ))
         if args.cmd == "epmc-supplement":
-            _print_json(
-                epmc_supplements.epmc_supplement(
-                    args.pmcid,
-                    outdir=args.outdir,
-                    download=args.download,
-                    authorization_ref=args.authorization_ref,
-                )
-            )
-            return 0
+            return _result(epmc_supplements.epmc_supplement(
+                args.pmcid,
+                outdir=args.outdir,
+                download=args.download,
+                authorization_ref=args.authorization_ref,
+                retries=args.retries,
+                backoff_seconds=args.backoff_seconds,
+                timeout=args.timeout,
+                use_cloudget=args.use_cloudget,
+            ))
         if args.cmd == "pipeline":
             entries = batch_pipeline.parse_pipeline_inputs(args.ids, input_path=args.input)
             if not entries:
-                print("Provide at least one identifier or --input file.", file=sys.stderr)
-                return 2
+                return _result({
+                    "status": "error",
+                    "error": {"code": "INVALID_ARGUMENT", "message": "Provide an identifier or --input."},
+                })
             res = batch_pipeline.run_pipeline(
                 entries,
                 outdir=args.outdir,
+                xml_first=not args.no_xml,
                 always_pdf=args.always_pdf,
                 with_supplements=args.supplements or args.download_supplements,
                 download_supplements=args.download_supplements,
+                authorization_ref=args.authorization_ref,
+                use_cloudget=not args.no_cloudget,
+                timeout=args.timeout,
             )
-            _print_json(res)
-            return 0
+            return _result(res)
         if args.cmd == "lib":
-            return lib_cli.main(args.lib_args)
+            return lib_cli.run(args)
         if args.cmd == "ablesci":
             return _cmd_ablesci(args)
         if args.cmd == "to-md":
@@ -743,9 +853,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  queue_file: {res['queue_file']}", file=sys.stderr)
             return 0 if res.get("ok") else 1
         if args.cmd == "mcp":
-            from .mcp_server import main as mcp_main
-
-            return mcp_main()
+            return serve_mcp_stdio(profile=args.profile)
     except MissingPdfDependencyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -754,3 +862,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -100,7 +100,7 @@ def test_auth_ablesci_never_stores_cookie(tmp_path: Path, monkeypatch, capsys) -
     assert "SUPER_SECRET_COOKIE_12345" not in json.dumps(doc)
 
 
-def test_pdf_install_hint_uses_github_direct_reference(tmp_path: Path, monkeypatch) -> None:
+def test_pdf_extra_uses_the_same_release(tmp_path: Path, monkeypatch) -> None:
     import importlib.util
     import pytest
     from litkit.parse import MissingPdfDependencyError, require_pymupdf
@@ -108,7 +108,7 @@ def test_pdf_install_hint_uses_github_direct_reference(tmp_path: Path, monkeypat
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name in {"pymupdf", "PIL"} else object())
     doc = run_doctor(config_path=tmp_path / "missing.toml", env={}, home=tmp_path)
     hint = doc["checks"]["pdf_extras"]["install_hint"]
-    assert hint == 'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
+    assert ".[pdf]" in hint and "git+" not in hint
 
     real_import = __import__
 
@@ -120,4 +120,4 @@ def test_pdf_install_hint_uses_github_direct_reference(tmp_path: Path, monkeypat
     monkeypatch.setattr("builtins.__import__", fake_import)
     with pytest.raises(MissingPdfDependencyError) as exc_info:
         require_pymupdf()
-    assert "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit" in str(exc_info.value)
+    assert hint in str(exc_info.value)

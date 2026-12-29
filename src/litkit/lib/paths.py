@@ -1,4 +1,4 @@
-"""Locate project literature library root (`catalog.tsv`) and configure submodule paths."""
+"""定位文献库根目录，并把各模块的路径常量指过去。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ MARKER = "catalog.tsv"
 
 
 def find(explicit: str | None = None) -> Path:
-    """Resolve library path: --lib > $LITKIT_LIB > walk upward for catalog.tsv > ./literature."""
+    """--lib > $LITKIT_LIB > 从当前目录往上找含 catalog.tsv 的目录（或其下的 literature/）。找不到就用 ./literature。"""
     if explicit:
         return Path(explicit).expanduser().resolve()
     if env := os.environ.get("LITKIT_LIB"):

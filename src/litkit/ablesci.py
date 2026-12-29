@@ -13,7 +13,6 @@ Layer 2 (Per-Batch Approval Gate): `fetch` / `pipeline` / `ablesci queue` ONLY g
 from __future__ import annotations
 
 import csv
-import hashlib
 import html as html_lib
 import json
 import os
@@ -29,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, TypedDict
 
-from ..config import LitkitConfig, load_config
+from .config import LitkitConfig, load_config
 from . import downloader
 
 DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.I)
@@ -955,14 +954,6 @@ def select_runner(
             raise ValueError("--command is required for command runner")
         return CommandRunner(browser_command)
     return UnconfiguredRunner()
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _item_output_path(destination: Path, item: dict[str, Any]) -> Path:

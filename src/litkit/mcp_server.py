@@ -1,6 +1,4 @@
-"""Lean 7-tool stdio JSON-RPC 2.0 MCP server for litkit (pure stdlib).
-
-Exposes exactly 7 high-level atomic tools:
+"""Litkit stdio MCP server. The full profile advertises seven tools:
 1. litkit_search
 2. litkit_fetch
 3. litkit_to_md
@@ -12,20 +10,28 @@ Exposes exactly 7 high-level atomic tools:
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__
-from .config import load_config
-from .fetch import ablesci, access, epmc_supplements, supplements
-from .parse import MissingPdfDependencyError, convert_pdf_to_md, convert_xml_file
-from .pipeline import ingest_target
-from .search import discover, openalex, pubmed
-from .shelf.store import export_notes_for_target, list_shelf_papers
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from litkit import __version__, mcp_legacy
+from litkit.config import load_config
+from litkit.fetch import ablesci, access, epmc_supplements, supplements
+from litkit.parse import MissingPdfDependencyError, convert_pdf_to_md, convert_xml_file
+from litkit.pipeline import ingest_target
+from litkit.search import discover, openalex, pubmed
+from litkit.search.queries import SEARCH_TOOL, query_page
+from litkit.shelf.evidence import export_evidence
+from litkit.shelf.store import export_notes_for_target, list_shelf_papers
 
 PROTOCOL_VERSION = "2024-11-05"
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", PROTOCOL_VERSION)
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -120,6 +126,10 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Shelf paper_id or local path to paper HTML."},
+                "format": {
+                    "type": "string", "enum": ["markdown", "evidence-v1"], "default": "markdown",
+                    "description": "Use evidence-v1 for portable notes with paper identity and locators, excluding AI threads.",
+                },
                 "shelf_dir": {"type": "string"},
             },
             "required": ["target"],
@@ -149,15 +159,24 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+PROFILES = {"full": TOOLS, "legacy": mcp_legacy.TOOLS, "search": [SEARCH_TOOL]}
+
+
+class _UnknownToolError(KeyError):
+    """Distinguish unknown tool names from failures inside a known tool."""
+
+
 def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Execute one of the 7 exposed MCP tools and return a JSON-serializable result dict."""
+    """Execute a full-profile action or a supported alias."""
     args = arguments or {}
+    if name in mcp_legacy.NAMES:
+        return mcp_legacy.call(name, args)
 
     if name == "litkit_search":
         source = str(args.get("source") or "pubmed").strip().lower()
         query = str(args.get("query") or "").strip()
         ident = str(args.get("identifier") or "").strip()
-        limit = int(args.get("limit") or 10)
+        limit = int(args.get("limit", 10))
         if source == "pubmed":
             return pubmed.search(query, page_size=limit)
         if source == "openalex":
@@ -175,7 +194,10 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
 
     if name == "litkit_fetch":
         mode = str(args.get("mode") or "oa").strip().lower()
-        ids = [str(x).strip() for x in (args.get("ids") or []) if str(x).strip()]
+        raw_ids = args.get("ids")
+        if not isinstance(raw_ids, list):
+            return {"ok": False, "error": "ids must be a non-empty list"}
+        ids = [str(x).strip() for x in raw_ids if str(x).strip()]
         outdir = args.get("outdir")
         download = bool(args.get("download", False))
         if not ids:
@@ -244,6 +266,11 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
         if not target:
             return {"ok": False, "error": "target is required"}
         cfg = load_config(shelf_dir=args.get("shelf_dir"))
+        fmt = args.get("format", "markdown")
+        if fmt == "evidence-v1":
+            return export_evidence(target, shelf_dir=cfg.shelf.dir, config=cfg)
+        if fmt != "markdown":
+            return {"ok": False, "error": "Unsupported notes format"}
         return export_notes_for_target(target, shelf_dir=cfg.shelf.dir, config=cfg)
 
     if name == "litkit_ablesci_queue":
@@ -267,16 +294,35 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
             ),
         }
 
-    raise KeyError(f"Unknown tool: {name}")
+    raise _UnknownToolError(f"Unknown tool: {name}")
 
 
-def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
+def _tool_failed(name: str, args: dict[str, Any], result: dict[str, Any]) -> bool:
+    if result.get("ok") is False or result.get("status") in {"error", "no_body"}:
+        return True
+    # Discovery can succeed even when every requested download failed. Keep
+    # empty searches and batches with usable files as successful results.
+    if name == "litkit_fetch" and args.get("download"):
+        records = result.get("records", [])
+        return bool(records) and all(
+            (record.get("pdf_status") in {"error", "not_available"} and not record.get("has_body"))
+            or record.get("download_status") in {"failed", "blocked"}
+            for record in records
+        )
+    return False
+
+
+def handle_rpc_request(
+    msg: dict[str, Any], *, profile: str = "full", before_lookup: Callable[[], None] | None = None,
+) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
     method = msg.get("method")
     req_id = msg.get("id")
-    params = msg.get("params") or {}
+    params = msg.get("params", {})
 
-    if method == "notifications/initialized" or (req_id is None and str(method or "").startswith("notifications/")):
+    if req_id is None:
         return None
 
     def ok(result: dict[str, Any]) -> dict[str, Any]:
@@ -285,39 +331,66 @@ def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     def err(code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
+    if not isinstance(params, dict):
+        return err(-32602, "Expected an object for params")
+    if profile not in PROFILES:
+        return err(-32602, "Unknown MCP profile")
     if method == "initialize":
+        protocol = params.get("protocolVersion", PROTOCOL_VERSION)
         return ok(
             {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": protocol if protocol in PROTOCOLS else PROTOCOLS[0],
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "litkit", "version": __version__},
+                "serverInfo": {"name": "literature" if profile == "legacy" else "litkit", "version": __version__},
             }
         )
     if method == "ping":
         return ok({})
     if method == "tools/list":
-        return ok({"tools": TOOLS})
+        return ok({"tools": PROFILES[profile]})
     if method == "tools/call":
         tname = str(params.get("name") or "")
-        targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        targs = params.get("arguments", {})
+        if not isinstance(targs, dict):
+            return err(-32602, "Expected an object for arguments")
+        if profile == "search" and tname != SEARCH_TOOL["name"]:
+            return err(-32602, "Tool unavailable in search profile")
+        if profile == "legacy" and tname not in mcp_legacy.NAMES:
+            return ok({"content": [{"type": "text", "text": "Unknown literature tool"}], "isError": True})
         try:
-            res = call_tool(tname, targs)
-        except KeyError as exc:
+            if profile == "search":
+                res = query_page(
+                    targs, pubmed=pubmed.search, openalex=openalex.openalex_search,
+                    before_lookup=before_lookup,
+                )
+            else:
+                if before_lookup and (tname in mcp_legacy.NAMES or tname in {"litkit_search", "litkit_fetch"}):
+                    before_lookup()
+                res = call_tool(tname, targs)
+        except _UnknownToolError as exc:
             return err(-32602, str(exc))
         except Exception as exc:  # noqa: BLE001
+            if profile == "search" and isinstance(exc, ValueError):
+                return err(-32602, str(exc))
+            message = "Search failed" if profile == "search" else "Literature tool failed"
             return ok(
                 {
-                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": message}, ensure_ascii=False)}],
                     "isError": True,
                 }
             )
         return ok(
             {
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-                "isError": False,
+                "isError": _tool_failed(tname, targs, res),
             }
         )
     return err(-32601, f"Method not found: {method}")
+
+
+def handle(message: dict[str, Any], *, profile: str = "legacy") -> dict[str, Any] | None:
+    """Keep the original Python entry point for literature_* clients."""
+    return handle_rpc_request(message, profile=profile)
 
 
 def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
@@ -360,6 +433,9 @@ def _write_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> N
 def serve_mcp_stdio(
     in_stream: BinaryIO | None = None,
     out_stream: BinaryIO | None = None,
+    *,
+    profile: str = "full",
+    before_lookup: Callable[[], None] | None = None,
 ) -> int:
     instream = in_stream or sys.stdin.buffer
     outstream = out_stream or sys.stdout.buffer
@@ -375,15 +451,19 @@ def serve_mcp_stdio(
             continue
         if msg is None:
             break
-        resp = handle_rpc_request(msg)
+        resp = handle_rpc_request(msg, profile=profile, before_lookup=before_lookup)
         if resp is not None:
             _write_message(outstream, resp, framing)
     return 0
 
 
-def main() -> int:
-    return serve_mcp_stdio()
+def main(argv: list[str] | None = None, *, before_lookup: Callable[[], None] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="litkit-mcp")
+    parser.add_argument("--profile", choices=tuple(PROFILES), default="full")
+    return serve_mcp_stdio(profile=parser.parse_args(argv).profile, before_lookup=before_lookup)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Legacy clients execute the file directly. Module and console commands share the full profile.
+    defaults = ["--profile", "legacy"] if __spec__ is None else []
+    raise SystemExit(main([*defaults, *sys.argv[1:]]))

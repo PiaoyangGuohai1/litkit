@@ -1,4 +1,4 @@
-"""Project literature catalog (`literature/catalog.tsv`) reading, atomic writing, locking, and deduplicating."""
+"""文献总表 literature/catalog.tsv 的读写、合并和命名。只用标准库。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from pathlib import Path
 
 Row = dict[str, str]
 
+# 文献库根目录（里面有 catalog.tsv、search/、papers/）。由 cli 按 --lib / $LITKIT_LIB / 当前目录向上找定下来，
+# 再用 paths.configure() 一次性改写各模块的路径常量。这里的默认值只在没配置时兜底。
 LIT = Path.cwd() / "literature"
 CATALOG = LIT / "catalog.tsv"
 
@@ -24,6 +26,7 @@ COLUMNS = [
 ]
 PRIORITY_ORDER = {"A": 0, "B": 1, "C": 2}
 
+# 期刊简称；没有的取期刊名首字母缩写，见 venue_abbr()
 VENUE_ABBR = {
     "nature": "Nature", "science": "Science", "cell": "Cell",
     "nature biotechnology": "NatBiotech", "nature methods": "NatMethods",
@@ -54,11 +57,8 @@ VENUE_ABBR = {
     "international conference on machine learning": "ICML",
     "international conference on learning representations": "ICLR",
 }
-STOP = {
-    "a", "an", "the", "of", "for", "in", "on", "and", "to", "with", "by", "from",
-    "via", "using", "at", "into", "is", "are", "towards", "toward", "single", "cell", "cells",
-}
-PARTICLES = {"la", "le", "de", "di", "da", "del", "van", "von", "der", "den", "du", "dos", "das"}
+STOP = {"a", "an", "the", "of", "for", "in", "on", "and", "to", "with", "by", "from",
+        "via", "using", "at", "into", "is", "are", "towards", "toward", "single", "cell", "cells"}
 
 
 def ascii_fold(text: str) -> str:
@@ -71,22 +71,24 @@ def norm_title(title: str) -> str:
 
 def venue_abbr(venue: str, typ: str = "") -> str:
     low = (venue or "").strip().lower()
-    low = re.sub(r"\s*\(.*?\)\s*", " ", low).strip()
+    low = re.sub(r"\s*\(.*?\)\s*", " ", low).strip()  # 'bioRxiv (Cold Spring Harbor Laboratory)'
     for cand in (low, low.removeprefix("the ")):
         if cand in VENUE_ABBR:
             return VENUE_ABBR[cand]
     for pre in ("biorxiv", "arxiv", "medrxiv", "research square", "ssrn", "chemrxiv"):
         if low.startswith(pre):
-            return {"research square": "ResearchSquare", "ssrn": "SSRN", "chemrxiv": "ChemRxiv"}.get(
-                pre, VENUE_ABBR.get(pre, pre)
-            )
+            return {"research square": "ResearchSquare", "ssrn": "SSRN", "chemrxiv": "ChemRxiv"}.get(pre, VENUE_ABBR.get(pre, pre))
     words: list[str] = [w for w in re.findall(r"[A-Za-z]+", ascii_fold(low)) if w not in STOP]
     if not words:
         return "Preprint" if typ == "preprint" else "NA"
     return "".join(w[:4].capitalize() for w in words[:3])
 
 
+PARTICLES = {"la", "le", "de", "di", "da", "del", "van", "von", "der", "den", "du", "dos", "das"}
+
+
 def surname(display_name: str) -> str:
+    """末词为姓；带 la / van 等前缀的连上（La Manno → LaManno），连字符各段首字母大写。"""
     parts = re.findall(r"[A-Za-z][A-Za-z'\-]*", ascii_fold(display_name or ""))
     if not parts:
         return "Anon"
@@ -101,6 +103,7 @@ def surname(display_name: str) -> str:
 
 
 def short_title(title: str) -> str:
+    """书名号前的方法名（如 'CellRank: ...' → CellRank），否则取 3 个实词。"""
     t = ascii_fold(title or "")
     head = re.split(r"[:：]", t, maxsplit=1)[0].strip()
     if ":" in t and 1 <= len(head.split()) <= 2 and len(head) <= 20:
@@ -110,14 +113,8 @@ def short_title(title: str) -> str:
 
 
 def make_key(row: Row, taken: set[str]) -> str:
-    base = "_".join(
-        [
-            surname(row.get("first_author", "")),
-            str(row.get("year") or "NA"),
-            short_title(row.get("title", "")),
-            venue_abbr(row.get("venue", ""), row.get("type", "")),
-        ]
-    )
+    base = "_".join([surname(row.get("first_author", "")), str(row.get("year") or "NA"),
+                     short_title(row.get("title", "")), venue_abbr(row.get("venue", ""), row.get("type", ""))])
     key, i = base, 0
     while key in taken:
         i += 1
@@ -127,15 +124,16 @@ def make_key(row: Row, taken: set[str]) -> str:
 
 @contextlib.contextmanager
 def locked(wait: bool = True):
-    """Hold an exclusive flock on `<lib>/catalog.lock` across mutating commands."""
+    """写操作持有排他锁，防止并发覆盖。wait=False 时拿不到锁就退出。
+    flock 随进程退出自动释放，崩溃不会留死锁。"""
     lock = CATALOG.with_name("catalog.lock")
     with lock.open("a") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if not wait:
-                raise SystemExit(f"Another litkit process is modifying {CATALOG}; retry once finished.")
-            print(f"Waiting for another litkit process modifying {CATALOG.name}...", file=sys.stderr, flush=True)
+                raise SystemExit(f"另一个 litkit 进程正在改 {CATALOG}，等它结束再跑")
+            print(f"另一个 litkit 进程正在改 {CATALOG.name}，等它结束…", file=sys.stderr, flush=True)
             fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -153,10 +151,8 @@ def read(path: Path | None = None) -> list[Row]:
 
 def write(rows: list[Row], path: Path | None = None) -> None:
     path = path or CATALOG
-    rows = sorted(
-        rows,
-        key=lambda r: (PRIORITY_ORDER.get(r["priority"], 9), r["domain"], -int(r["year"] or 0), r["key"]),
-    )
+    rows = sorted(rows, key=lambda r: (PRIORITY_ORDER.get(r["priority"], 9), r["domain"],
+                                       -int(r["year"] or 0), r["key"]))
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, COLUMNS, delimiter="\t", lineterminator="\n", extrasaction="ignore")
@@ -172,20 +168,19 @@ def union(a: str, b: str) -> str:
 
 
 def merge(rows: list[Row], new: Row) -> tuple[list[Row], bool]:
-    """Deduplicate by OpenAlex ID, DOI, or normalized title while preserving existing keys."""
+    """按 openalex / doi / 规范化标题去重。已有的 key 永不改。返回 (rows, 是否新增)。"""
     nt = norm_title(new["title"])
     for r in rows:
-        same = (
-            (new["openalex"] and r["openalex"] == new["openalex"])
-            or (new["doi"] and r["doi"].lower() == new["doi"].lower())
-            or (len(nt) > 25 and norm_title(r["title"]) == nt)
-        )
+        same = ((new["openalex"] and r["openalex"] == new["openalex"])
+                or (new["doi"] and r["doi"].lower() == new["doi"].lower())
+                or (len(nt) > 25 and norm_title(r["title"]) == nt))
         if not same:
             continue
         for f in ("topics", "qids"):
             r[f] = union(r[f], new[f])
         if PRIORITY_ORDER.get(new["priority"], 9) < PRIORITY_ORDER.get(r["priority"], 9):
             r["priority"], r["domain"] = new["priority"], new["domain"]
+        # 预印本和正式版合并时，题录换成正式版，key 不动
         if r["type"] == "preprint" and new["type"] not in ("preprint", ""):
             for f in ("venue", "type", "doi", "year", "openalex", "pmid", "pmcid"):
                 r[f] = new[f] or r[f]

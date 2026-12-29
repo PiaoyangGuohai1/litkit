@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 from typing import Any
 
-from ...search import http
+from ..search import http
 from .catalog import LIT, Row
 
 Work = dict[str, Any]
@@ -33,34 +35,51 @@ def _get(params: dict[str, Any], refresh: bool = False) -> Work:
     oa_extra = http.openalex_params()
     extra_qs = urllib.parse.urlencode(oa_extra)
     url = f"{API}?{raw}" + (f"&{extra_qs}" if extra_qs else "")
-    data: Work = {}
-    for attempt in range(4):
+    for attempt in range(5):
         wait = 0.25 - (time.time() - _last[0])
         if wait > 0:
             time.sleep(wait)
         _last[0] = time.time()
         status, body, err = http.http_get(url, timeout=30.0)
-        if not err and body:
-            data = json.loads(body)
+        if status == 200 and not err and body:
             break
-        if status == 429 and "api_key=" in url:
-            url = f"{API}?{raw}"
-            continue
-        if attempt == 3 or (status and status not in (429, 500, 502, 503, 504)):
-            raise RuntimeError(err or f"HTTP {status}")
+        # http_get handles Retry-After and the bounded 429 retry.
+        if attempt == 4 or status not in (0, 500, 502, 503, 504):
+            if status >= 400:
+                raise urllib.error.HTTPError(API, status, "OpenAlex request failed", {}, None)
+            raise RuntimeError("OpenAlex request failed")
         time.sleep(1.5 * (2**attempt))
-    cpath.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ValueError("Invalid OpenAlex works response")
+    if not all(isinstance(work, dict) for work in data["results"]):
+        raise ValueError("Invalid OpenAlex work")
+    meta = data.get("meta", {})
+    if not isinstance(meta, dict) or type(meta.get("count", 0)) is not int:
+        raise ValueError("Invalid OpenAlex count")
+    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=CACHE, delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(body)
+        pending.replace(cpath)
+    finally:
+        pending.unlink(missing_ok=True)
     return data
 
 
-def search_with_total(query: str, n: int, sort: str = "relevance", from_year: str = "") -> tuple[list[Work], int]:
+def search_with_total(
+    query: str, n: int, sort: str = "relevance", from_year: str = "", *, refresh: bool = False
+) -> tuple[list[Work], int]:
     flt = f"title_and_abstract.search:{query},type:article|preprint|review"
     if from_year:
         flt += f",from_publication_date:{from_year}-01-01"
     params: dict[str, Any] = {"filter": flt, "per-page": min(n, 200)}
     if sort == "cited":
         params["sort"] = "cited_by_count:desc"
-    data = _get(params)
+    elif sort == "recent":
+        params["sort"] = "publication_date:desc"
+    data = _get(params, refresh=refresh)
     return data.get("results", [])[:n], int((data.get("meta") or {}).get("count") or 0)
 
 

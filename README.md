@@ -49,6 +49,8 @@ Tested on **macOS** and **Linux** (Python 3.12+).
 
 ### 1. Install
 
+Use Git, uv and Python 3.12+. Choose one installation method. If the executables are outside PATH, locate them with `uv tool dir --bin`.
+
 ```bash
 # Recommended: full install with PDF parsing & lossless HTML figures (from GitHub)
 uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
@@ -66,8 +68,20 @@ uv tool install ".[pdf]"   # or: uv tool install .
 
 ```bash
 litkit init              # Creates ~/.config/litkit/config.toml (0600) and ~/PaperLibrary
-litkit doctor            # Verifies Python, [pdf] extras, downloaders, LLM, shelf & Ablesci
+litkit describe --json   # Release, capabilities and optional dependencies, without user settings
+litkit doctor --json     # Verifies Python, [pdf] extras, downloaders, LLM, shelf & Ablesci
 ```
+
+For PDF work confirm `checks.pdf_extras.ready` is true.
+
+To share one paper shelf with Docrev, set `PAPER_LIBRARY_DIR` to the same directory
+for both readers. Explicit `--shelf-dir` and `LITKIT_SHELF_DIR` take precedence.
+Both readers use `INDEX.tsv` and the same HTML and JSON annotation files.
+Export one paper for a task with `litkit notes ID --format evidence-v1 --out notes.json`.
+
+For scheduled updates, use `litkit lib harvest --refresh`. Set `sort` to `recent`
+in `search/queries.tsv` for newest first. A failed query returns `-1` in the per-query
+report and exit status 1. Its previous cache stays available for `litkit lib harvest`.
 
 ### 3. Run Standalone Stages or End-to-End `ingest`
 
@@ -84,7 +98,7 @@ litkit pipeline 10.1038/s41586-020-2649-2 PMC7092803 --outdir ./batch
 # Stage 3: Parse local PDF or JATS XML
 litkit to-md paper.pdf -o draft.md
 litkit xml-to-md fulltext.xml -o draft.md
-litkit to-html paper.pdf --no-open
+litkit to-html paper.pdf --no-shelf --no-open
 
 # Stage 4: Incremental block-level EN<->ZH Markdown translation (SQLite cached)
 litkit translate draft.md --suffix .zh.md
@@ -93,12 +107,15 @@ litkit translate draft.md --suffix .zh.md
 litkit shelf                         # Launches local shelf UI (default http://127.0.0.1:18900)
 litkit shelf --search "transport"    # SQLite FTS5 query across metadata & notes
 litkit notes MyPaper_2025            # Export highlights, figure boxes & margin notes to Markdown
+litkit notes MyPaper_2025 --format evidence-v1 --out notes.json  # Share complete notes, locators and DOI without AI threads or shelf paths
 
 # One-shot chained pipeline (stop at any stage with --until)
 litkit ingest paper.pdf --until md
 litkit ingest paper.pdf --until html --no-translate
 litkit ingest paper.pdf --until shelf --remark "Core baseline method" --no-open
 ```
+
+`to-md` and `xml-to-md` only write Markdown. To search a paper, run `litkit ingest <original-file> --until shelf --no-translate --no-open --json`, then `litkit shelf --search "title words" --json` and `litkit notes <paper_id> --json` on the same shelf. Read the body at `md_path`. For headless runs use `--no-open` with `ingest` and `to-html`. By default `to-html` also registers the paper.
 
 ---
 
@@ -141,15 +158,33 @@ See [`examples/config.example.toml`](examples/config.example.toml) for a complet
 
 ### Agent Skill
 
+From the project root, use Node.js 22.20+ and npx. The two `-y` flags accept prompts from npx and the installer. Check the project files because an interactive install can exit 0 with closed stdin before writing anything.
+
 ```bash
-npx skills add PiaoyangGuohai1/litkit
+npx -y skills@1.12.2 add PiaoyangGuohai1/litkit --skill litkit --agent universal -y -p --no-telemetry </dev/null
+test -s .agents/skills/litkit/SKILL.md && test -s skills-lock.json
 ```
 
 Or paste [`docs/AI_SETUP_PROMPT.md`](docs/AI_SETUP_PROMPT.md) into any AI assistant (Claude Code, Codex, Antigravity, Cursor, OpenCode) to automate installation and verification.
 
 ### MCP Server (`litkit mcp` / `litkit-mcp`)
 
-Add `litkit` to any MCP-compatible client:
+The default profile lists seven tools and accepts the original `literature_*` calls. Use `litkit mcp --profile legacy` to list those twelve tools.
+
+For agents that only need bibliographic metadata, run `litkit mcp --profile search`.
+It exposes one read-only action, `litkit_search`, with `source` (`pubmed` or `openalex`),
+`query` (up to 512 characters) and `limit` (1–50, default 10). The same validation
+applies to `litkit search --json-stdin` and `litkit openalex-search --json-stdin`.
+The CLI command selects the source. Send one JSON object such as
+`{"query":"optimal transport","limit":3}`, then close stdin. Results follow the
+database's order. Exit 0 includes an empty page, 1 signals an upstream failure,
+and 2 signals an invalid request.
+
+Existing scripts can use `--query` and `--page-size` for searches and repeated
+`--id` for retrieval. `export --id` defaults to RIS in JSON and `export ID`
+defaults to plain BibTeX. Use `--format` to choose a format explicitly.
+
+Merge this stdio entry into clients using `mcpServers`. Alternatively use `"command":"litkit-mcp","args":[]`. If needed, use the absolute executable path from `command -v litkit` or `command -v litkit-mcp`.
 
 ```json
 {
@@ -161,6 +196,8 @@ Add `litkit` to any MCP-compatible client:
   }
 }
 ```
+
+After reloading the client, confirm `tools/list` returns the seven names below. Run `tools/call` with `{"name":"litkit_shelf_search","arguments":{"limit":1}}`. Expect `result.isError=false` and `ok=true` in the JSON text, even on an empty shelf. See the [standalone Skill](skills/litkit/SKILL.md) for a shell test. `litkit unpaywall` and `litkit pipeline` are CLI-only.
 
 | # | Tool Name | Purpose |
 |---|---|---|

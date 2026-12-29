@@ -1,4 +1,4 @@
-"""Article-level public access discovery (Crossref + OpenAlex landing/PDF candidates; never bypasses publisher controls)."""
+"""Article-level access discovery, separate from the existing OA fetch paths."""
 
 from __future__ import annotations
 
@@ -12,12 +12,18 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from ..search import http
+try:
+    from . import client
+except ImportError:
+    import importlib
 
+    client = importlib.import_module("client")
+
+DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.I)
 ALLOWED_SOURCES = ("crossref", "openalex")
 
 
-class PublisherPageParser(HTMLParser):
+class _PublisherPageParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.pdf_urls: list[str] = []
@@ -34,32 +40,29 @@ class PublisherPageParser(HTMLParser):
                 self.pdf_urls.append(href)
 
 
+PublisherPageParser = _PublisherPageParser
+
+
 def _doi(value: str) -> str | None:
-    return http.clean_doi(value)
+    return client.clean_doi(value)
 
 
 def _pmid(value: str) -> str | None:
     token = value.strip()
-    return token if http.PMID_RE.match(token) else None
+    return token if client.PMID_RE.match(token) else None
 
 
 def _url_list(values: list[Any]) -> list[str]:
-    return list(
-        dict.fromkeys(
-            str(value)
-            for value in values
-            if isinstance(value, str) and value.startswith(("http://", "https://"))
-        )
-    )
+    return list(dict.fromkeys(str(value) for value in values if isinstance(value, str) and value.startswith(("http://", "https://"))))
 
 
 def _openalex(identifier: str) -> tuple[dict[str, Any] | None, str | None]:
     key = f"doi:{_doi(identifier)}" if _doi(identifier) else f"pmid:{_pmid(identifier)}"
-    url = f"{http.OPENALEX}/works/{urllib.parse.quote(key, safe=':')}"
-    query = urllib.parse.urlencode(http.openalex_params())
+    url = f"{client.OPENALEX}/works/{urllib.parse.quote(key, safe=':')}"
+    query = urllib.parse.urlencode(client._oa_params())
     if query:
         url = f"{url}?{query}"
-    status, body, error = http.http_get(url, timeout=45.0)
+    status, body, error = client._http_get(url, timeout=45.0)
     if error:
         return None, "not_found" if status == 404 else error
     try:
@@ -70,8 +73,8 @@ def _openalex(identifier: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _crossref(doi: str) -> tuple[dict[str, Any] | None, str | None]:
-    url = f"{http.CROSSREF}/{urllib.parse.quote(doi, safe='')}"
-    status, body, error = http.http_get(url, timeout=45.0)
+    url = f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='') }"
+    status, body, error = client._http_get(url, timeout=45.0)
     if error:
         return None, "not_found" if status == 404 else error
     try:
@@ -121,7 +124,7 @@ def _classify_http(status: int, content_type: str | None, body: bytes, error: st
 
 def _download(url: str, outdir: str, stem: str) -> dict[str, Any]:
     try:
-        status, body, content_type, error = http.http_get_bytes(url)
+        status, body, content_type, error = client._http_get_bytes(url)
     except (OSError, ValueError) as exc:
         status, body, content_type, error = 0, b"", None, str(exc)
     classification = _classify_http(status, content_type, body, error)
@@ -141,77 +144,49 @@ def _download(url: str, outdir: str, stem: str) -> dict[str, Any]:
     path = Path(outdir) / f"access_{re.sub(r'[^A-Za-z0-9._-]+', '_', stem)}.pdf"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".litkit-", dir=path.parent) as stage_dir:
+        with tempfile.TemporaryDirectory(prefix=".literature-", dir=path.parent) as stage_dir:
             staged = Path(stage_dir) / "payload"
             staged.write_bytes(body)
             os.link(staged, path)
     except OSError as exc:
         result["reason"] = f"save_failed: {exc}"
         return result
-    result.update(
-        download_status="downloaded",
-        saved_path=str(path),
-        sha256=hashlib.sha256(body).hexdigest(),
-        reason=None,
-    )
+    result.update(download_status="downloaded", saved_path=str(path), sha256=hashlib.sha256(body).hexdigest(), reason=None)
     return result
 
 
 def _publisher_page_candidates(url: str) -> tuple[list[str], str | None]:
-    status, body, error = http.http_get(url, timeout=10.0)
+    status, body, error = client._http_get(url, timeout=10.0)
     classification = _classify_http(status, None, body.encode("utf-8"), error)
     if classification in {"forbidden_or_challenge", "challenge", "login_or_paywall"}:
         return [], classification
     if error or status < 200 or status >= 300:
         return [], error or f"HTTP {status}"
-    parser = PublisherPageParser()
+    parser = _PublisherPageParser()
     parser.feed(body)
     return _url_list([urllib.parse.urljoin(url, candidate) for candidate in parser.pdf_urls]), None
 
 
 def discover_access(
-    ids: list[str],
-    *,
-    outdir: str | None = None,
-    download_pdf: bool = False,
+    ids: list[str], *, outdir: str | None = None, download_pdf: bool = False,
     sources: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Discover article-level public routes; never bypasses publisher controls or CAPTCHAs."""
+    """Discover article-level public routes; never bypasses publisher controls."""
     selected_sources = sources or list(ALLOWED_SOURCES)
     params = {"ids": ids, "outdir": outdir, "download_pdf": download_pdf, "sources": selected_sources}
-    if not ids or len(ids) > http.MAX_FETCH:
-        return http.make_result(
-            status="error",
-            error=http.make_error("INVALID_ARGUMENT", "ids is required and at most 5 ids are allowed"),
-            query_parameters=params,
-            database="Article access",
-        )
+    if not ids or len(ids) > client.MAX_FETCH:
+        return client._result(status="error", error=client._error("INVALID_ARGUMENT", "ids is required and at most 5 ids are allowed"), query_parameters=params, database="Article access")
     if download_pdf and not outdir:
-        return http.make_result(
-            status="error",
-            error=http.make_error("INVALID_ARGUMENT", "outdir is required when download_pdf is true"),
-            query_parameters=params,
-            database="Article access",
-        )
+        return client._result(status="error", error=client._error("INVALID_ARGUMENT", "outdir is required when download_pdf is true"), query_parameters=params, database="Article access")
     if any(source not in ALLOWED_SOURCES for source in selected_sources):
-        return http.make_result(
-            status="error",
-            error=http.make_error("INVALID_ARGUMENT", "sources must be crossref and/or openalex"),
-            query_parameters=params,
-            database="Article access",
-        )
+        return client._result(status="error", error=client._error("INVALID_ARGUMENT", "sources must be crossref and/or openalex"), query_parameters=params, database="Article access")
     records: list[dict[str, Any]] = []
     for raw in ids:
         token = str(raw).strip()
         doi = _doi(token)
         pmid = _pmid(token)
         if not doi and not pmid:
-            return http.make_result(
-                status="error",
-                error=http.make_error("INVALID_ARGUMENT", f"not a DOI or PMID: {raw}{http.id_hint(raw)}"),
-                query_parameters=params,
-                database="Article access",
-            )
+            return client._result(status="error", error=client._error("INVALID_ARGUMENT", f"not a DOI or PMID: {raw}{client._id_hint(raw)}"), query_parameters=params, database="Article access")
         crossref: dict[str, Any] = {}
         openalex: dict[str, Any] = {}
         reasons: list[str] = []
@@ -230,19 +205,20 @@ def discover_access(
                     url = link.get("URL")
                     if not isinstance(url, str):
                         continue
-                    if (
-                        str(link.get("content-type") or "").lower() == "application/pdf"
-                        or str(link.get("type") or "").lower() == "full-text"
-                    ):
+                    if str(link.get("content-type") or "").lower() == "application/pdf" or str(link.get("type") or "").lower() == "full-text":
                         candidate_urls.append(url)
                     else:
                         landing_urls.append(url)
+        pmcid = None
         if "openalex" in selected_sources:
             openalex_result, error = _openalex(token)
             openalex = openalex_result or {}
             if error:
                 reasons.append(f"openalex:{error}")
             if openalex:
+                pmcid = client.extract_pmcid(openalex)
+                if pmcid and (pdf_url := client._pmc_s3_pdf_url(pmcid)):
+                    candidate_urls.insert(0, pdf_url)
                 oa = openalex.get("best_oa_location") or {}
                 locations = openalex.get("locations") or []
                 for location in [oa, *locations]:
@@ -281,74 +257,37 @@ def discover_access(
         else:
             article_access, access_state, route = "none", "not_found", None
         record: dict[str, Any] = {
-            "id": token,
-            "doi": doi,
-            "pmid": pmid,
-            "title": (openalex or {}).get("title") or (crossref.get("title") or [None])[0],
-            "journal_oa_status": journal_oa,
-            "article_access": article_access,
-            "access_state": access_state,
-            "access_route": route,
-            "candidate_urls": candidate_urls,
-            "landing_page_urls": landing_urls,
-            "selected_url": None,
-            "download_status": "not_requested" if not download_pdf else "not_attempted",
-            "saved_path": None,
-            "sha256": None,
-            "http_status": None,
-            "content_type": None,
-            "reason": (
-                "; ".join([*reasons, *page_reasons])
-                if reasons or page_reasons
-                else ("no_public_route" if not candidate_urls and not landing_urls else None)
-            ),
-            "evidence": {
-                "sources": selected_sources,
-                "crossref_links": bool(crossref),
-                "openalex_locations": bool(openalex.get("locations") if openalex else False),
-            },
+            "id": token, "doi": doi, "pmid": pmid, "pmcid": pmcid, "title": (openalex or {}).get("title") or crossref.get("title", [None])[0],
+            "journal_oa_status": journal_oa, "article_access": article_access, "access_state": access_state,
+            "access_route": route, "candidate_urls": candidate_urls, "landing_page_urls": landing_urls,
+            "selected_url": None, "download_status": "not_requested" if not download_pdf else "not_attempted",
+            "saved_path": None, "sha256": None, "http_status": None, "content_type": None,
+            "reason": "; ".join([*reasons, *page_reasons]) if reasons or page_reasons else ("no_public_route" if not candidate_urls and not landing_urls else None),
+            "evidence": {"sources": selected_sources, "crossref_links": bool(crossref), "openalex_locations": bool(openalex.get("locations") if openalex else False)},
         }
         if download_pdf and candidate_urls:
             attempts: list[dict[str, Any]] = []
-            download: dict[str, Any] = {}
             for candidate in candidate_urls:
                 try:
                     download = _download(candidate, outdir or "", doi or pmid or token)
                 except (OSError, ValueError) as exc:
-                    download = {
-                        "selected_url": candidate,
-                        "download_status": "failed",
-                        "http_status": None,
-                        "content_type": None,
-                        "saved_path": None,
-                        "sha256": None,
-                        "reason": str(exc),
-                        "evidence": "download_exception",
-                    }
-                attempts.append({"url": candidate, "status": download["download_status"], "reason": download["reason"]})
+                    download = {"selected_url": candidate, "download_status": "failed",
+                                "http_status": None, "content_type": None, "saved_path": None,
+                                "sha256": None, "reason": str(exc), "evidence": "download_exception"}
+                attempts.append({"url": candidate, "status": download["download_status"],
+                                 "reason": download["reason"]})
                 if download["download_status"] == "downloaded":
                     record.update(download)
                     record["access_state"] = "downloaded"
                     break
             else:
                 record.update(download)
-                record["access_state"] = (
-                    "manual_worklist" if any(a["status"] == "blocked" for a in attempts) else "download_failed"
-                )
+                record["access_state"] = ("manual_worklist" if any(a["status"] == "blocked" for a in attempts)
+                                          else "download_failed")
                 record["reason"] = "; ".join(f"{a['url']}: {a['reason']}" for a in attempts)
             record["download_attempts"] = attempts
         records.append(record)
     for record in records:
-        http.append_manifest(outdir, {"channel": "literature_access_discover", **record})
-    status = (
-        "ok"
-        if any(record["access_state"] in {"candidate_pdf", "landing_page_only", "downloaded"} for record in records)
-        else "empty"
-    )
-    return http.make_result(
-        status=status,
-        records=records,
-        source_url="https://api.crossref.org/works + https://api.openalex.org/works",
-        query_parameters=params,
-        database="Article access",
-    )
+        client._append_manifest(outdir, {"channel": "literature_access_discover", **record})
+    status = "ok" if any(record["access_state"] in {"candidate_pdf", "landing_page_only", "downloaded"} for record in records) else "empty"
+    return client._result(status=status, records=records, source_url="https://api.crossref.org/works + https://api.openalex.org/works", query_parameters=params, database="Article access")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .ai_bridge import ai_status, build_interpretation_messages, stream_ai_interpretation
+from .evidence import export_evidence
 from .markdown_blocks import MarkdownBlock, parse_markdown_blocks, render_markdown_block_html
 from .review_html import (
     ReviewBlock,
@@ -62,6 +63,7 @@ __all__ = [
     "ensure_background_review_server",
     "ensure_shelf_layout",
     "ensure_shelf_server",
+    "export_evidence",
     "export_notes_for_target",
     "export_review_notes_markdown",
     "extract_review_html_state",

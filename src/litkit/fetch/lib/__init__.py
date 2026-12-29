@@ -1,7 +1,8 @@
-"""Project-scoped literature library (`catalog.tsv`, `search/`, `papers/<key>/`)."""
+"""Compatibility imports for the project library. All commands share the same configured paths."""
 
-from __future__ import annotations
+import sys
 
-from . import catalog, cli, files, harvest, init, openalex, paths, salvage
+from ...lib import catalog, cli, files, harvest, init, openalex, paths, salvage
 
-__all__ = ["catalog", "cli", "files", "harvest", "init", "openalex", "paths", "salvage"]
+for module in (catalog, cli, files, harvest, init, openalex, paths, salvage):
+    sys.modules[f"{__name__}.{module.__name__.split('.')[-1]}"] = module

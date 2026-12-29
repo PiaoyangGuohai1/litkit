@@ -24,6 +24,8 @@
 
 ## 快速安装
 
+准备好 Git、uv 和 Python 3.12+，任选一种方式安装。若命令不在 PATH 中，可用 `uv tool dir --bin` 查看可执行文件所在目录。
+
 ```bash
 # 推荐：完整安装（含 PDF 解析与无损原图 HTML，通过 GitHub 直装）
 uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"
@@ -46,12 +48,21 @@ uv tool install ".[pdf]"   # 纯核心：uv tool install .
 
 ```bash
 litkit init              # 生成 ~/.config/litkit/config.toml (0600) 并初始化 ~/PaperLibrary
-litkit doctor            # 一键检查 Python、[pdf] 扩展、下载器、LLM、书架与 Ablesci 状态
+litkit describe --json   # 查看发行标识、能力和选装缺项
+litkit doctor --json     # 检查 Python、[pdf] 扩展、下载器、LLM、书架与 Ablesci 状态
 ```
 
 ---
 
+项目周检用 `litkit lib harvest --refresh`。在 `search/queries.tsv` 里把 `sort` 设为 `recent`，就能按发表日期从新到旧检索。任一检索式失败时，该项返回 `-1`，进程退出码为 1。上次成功的缓存仍可供 `litkit lib harvest` 复用。
+
+与 Docrev 共用书架时，在两个进程中指定同一个 `PAPER_LIBRARY_DIR`。Litkit 优先采用
+`--shelf-dir` 和 `LITKIT_SHELF_DIR`。两个阅读器共用 `INDEX.tsv`、论文 HTML 和批注 JSON。
+用 `litkit notes ID --format evidence-v1 --out notes.json` 导出指定论文的批注、原文定位和 DOI。
+
 ## 常用命令速查
+
+处理 PDF 前确认体检结果中 `checks.pdf_extras.ready` 为 `true`。
 
 ```bash
 # 1. 多源检索
@@ -66,7 +77,7 @@ litkit pipeline 10.1038/s41586-020-2649-2 --outdir ./batch
 # 3. 解析 PDF / JATS XML 与生成交互式双语精读 HTML
 litkit to-md paper.pdf -o draft.md
 litkit xml-to-md fulltext.xml -o draft.md
-litkit to-html paper.pdf --no-open
+litkit to-html paper.pdf --no-shelf --no-open
 
 # 4. 块级缓存中英双向翻译与同步
 litkit translate draft.md --suffix .zh.md
@@ -75,12 +86,15 @@ litkit translate draft.md --suffix .zh.md
 litkit shelf                        # 打开本地书架 (http://127.0.0.1:18900)
 litkit shelf --search "流匹配"      # SQLite FTS5 同时搜题录、导读与批注
 litkit notes MyPaper_2025           # 导出高亮、图框、边距批注与 AI 问答为 Markdown
+litkit notes MyPaper_2025 --format evidence-v1 --out notes.json  # 交接该文的批注全文、位置和主文 DOI，排除会话与书架路径
 
 # 6. 一键串联入库（可用 --until 控制停在任意阶段）
 litkit ingest paper.pdf --until md
 litkit ingest paper.pdf --until html --no-translate
 litkit ingest paper.pdf --until shelf --remark "核心基线方法" --no-open
 ```
+
+`to-md` 和 `xml-to-md` 只生成 Markdown。要在书架上找到论文，先运行 `litkit ingest <原文件> --until shelf --no-translate --no-open --json`，再在同一书架运行 `litkit shelf --search "标题关键词" --json` 和 `litkit notes <paper_id> --json`。正文见返回的 `md_path`。无界面环境给 `ingest` 和 `to-html` 加 `--no-open`。`to-html` 默认也会入架，单独生成 HTML 时加 `--no-shelf`。
 
 ---
 
@@ -105,13 +119,27 @@ Ablesci 默认**关闭**（`[ablesci] enabled = false`），对不使用科研�
 
 ## Agent Skill 与 7 工具 MCP 接入
 
+默认列出七个工具，兼容旧版 `literature_*` 调用。运行 `litkit mcp --profile legacy` 可列出十二个旧工具。
+
+只查题录时，运行 `litkit mcp --profile search`。Agent 只会看到 `litkit_search`，
+参数为 `source`（`pubmed` 或 `openalex`）、`query`（最多 512 字符）和 `limit`（1–50，默认 10）。
+命令行可用 `litkit search --json-stdin` 或 `litkit openalex-search --json-stdin`。
+命令决定数据源，标准输入只传 `{"query":"optimal transport","limit":3}`，写完关闭输入。
+结果保留数据库排序。退出码 0 包括查无记录，1 表示上游故障，2 表示输入有误。
+
+旧脚本可继续用 `--query`、`--page-size` 和重复的 `--id`。`export --id` 默认返回含 RIS 的 JSON，
+`export ID` 默认输出 BibTeX 原文，`--format` 可指定格式。
+
+在项目根目录使用 Node.js 22.20+ 和 npx。两个 `-y` 分别确认 npx 和安装器的提示，`-p` 指定项目级安装。无终端时交互命令可能返回 0 却未写文件，请检查两个文件。
+
 ```bash
-npx skills add PiaoyangGuohai1/litkit
+npx -y skills@1.12.2 add PiaoyangGuohai1/litkit --skill litkit --agent universal -y -p --no-telemetry </dev/null
+test -s .agents/skills/litkit/SKILL.md && test -s skills-lock.json
 ```
 
 也可直接把 [`docs/AI_SETUP_PROMPT.zh-CN.md`](docs/AI_SETUP_PROMPT.zh-CN.md) 复制给任意 AI 编程助手自动完成安装、初始化、体检与 MCP 挂载。
 
-MCP 配置示例（7 个高内聚原子工具：`litkit_search`、`litkit_fetch`、`litkit_to_md`、`litkit_ingest`、`litkit_shelf_search`、`litkit_read_notes`、`litkit_ablesci_queue`）：
+MCP 通过 stdio 启动，入口任选 `litkit mcp` 或 `litkit-mcp`（后者用 `"command":"litkit-mcp","args":[]`）。客户端找不到命令时，填入 `command -v litkit` 或 `command -v litkit-mcp` 返回的绝对路径。
 
 ```json
 {
@@ -123,6 +151,10 @@ MCP 配置示例（7 个高内聚原子工具：`litkit_search`、`litkit_fetch`
   }
 }
 ```
+
+重载客户端后用 `tools/list` 核对 7 个工具（`litkit_search`、`litkit_fetch`、`litkit_to_md`、`litkit_ingest`、`litkit_shelf_search`、`litkit_read_notes`、`litkit_ablesci_queue`）。
+
+用 `tools/call` 调用 `{"name":"litkit_shelf_search","arguments":{"limit":1}}`，检查 `result.isError=false`，并解析返回文本确认 `ok=true`。空书架允许 `total=0`。`litkit unpaywall` 和 `litkit pipeline` 仅支持 CLI。可直接运行[独立 Skill 中的测试命令](skills/litkit/SKILL.md)。
 
 ---
 

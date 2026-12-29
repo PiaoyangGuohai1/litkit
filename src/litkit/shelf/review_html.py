@@ -32,19 +32,11 @@ from ..translate.blocks import needs_translation
 from ..translate.translator import translate_blocks
 from .ai_bridge import ai_status, stream_ai_interpretation
 from .markdown_blocks import MarkdownBlock, parse_markdown_blocks
+from .review_state import (
+    _ROWS_MARKED_RE, _TOC_SCRIPT_RE, _UI_MARK_RE, _safe_json_for_script,
+    extract_review_html_state, is_review_html, update_review_html_annotations,
+)
 
-_META_SCRIPT_RE = re.compile(
-    r'(<script\s+id="(?:litkit|docrev)-meta"\s+type="application/json">)([\s\S]*?)(</script>)',
-    re.I,
-)
-_ANN_SCRIPT_RE = re.compile(
-    r'(<script\s+id="(?:litkit|docrev)-annotations"\s+type="application/json">)([\s\S]*?)(</script>)',
-    re.I,
-)
-_TOC_SCRIPT_RE = re.compile(
-    r'(<script\s+id="(?:litkit|docrev)-toc"\s+type="application/json">)([\s\S]*?)(</script>)',
-    re.I,
-)
 _IMG_SRC_RE = re.compile(r'(<img\b[^>]*?\bsrc=")([^"]+)(")', re.I)
 _HEADING_TEXT_RE = re.compile(r"^#{1,6}\s+(.*?)(?:\s+#+)?\s*$")
 _HEADING_STRIP_RE = re.compile(r"^#{1,6}\s+")
@@ -62,8 +54,6 @@ _ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 _STRIKE_RE = re.compile(r"~~([^~\n]+)~~")
 
 READER_UI_VERSION = "litkit-1"
-_UI_MARK_RE = re.compile(r'<meta\s+name="(?:litkit|docrev)-ui"\s+content="([^"]*)"', re.I)
-_ROWS_MARKED_RE = re.compile(r"<!--(?:litkit|docrev):rows-->\n?([\s\S]*?)\n?<!--/(?:litkit|docrev):rows-->")
 _RUNTIME_CLASS_RE = re.compile(r'(<(?:section|div) class=")([^"]*)(")')
 _RUNTIME_CLASS_TOKENS = {"hidden", "pulse", "page-start", "drawing"}
 
@@ -339,10 +329,7 @@ class ReviewMeta:
     generated_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     )
-
-
-def _safe_json_for_script(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, indent=2).replace("</", "<\\/")
+    doi: str = ""
 
 
 def _inline_local_images_in_html(fragment: str, base_dir: Path | None) -> str:
@@ -372,49 +359,6 @@ def is_predominantly_chinese(text: str) -> bool:
     cjk = len(_CJK_RE.findall(text))
     latin = len(_LATIN_WORD_RE.findall(text))
     return cjk >= 12 and cjk >= latin * 0.45
-
-
-def is_review_html(text: str) -> bool:
-    return bool(_META_SCRIPT_RE.search(text) and _ANN_SCRIPT_RE.search(text))
-
-
-def extract_review_html_state(html_text: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    meta: dict[str, Any] = {}
-    anns: list[dict[str, Any]] = []
-    mm = _META_SCRIPT_RE.search(html_text)
-    if mm:
-        try:
-            meta = json.loads(mm.group(2))
-        except json.JSONDecodeError:
-            meta = {}
-    am = _ANN_SCRIPT_RE.search(html_text)
-    if am:
-        try:
-            parsed = json.loads(am.group(2))
-            if isinstance(parsed, list):
-                anns = [x for x in parsed if isinstance(x, dict)]
-        except json.JSONDecodeError:
-            anns = []
-    return meta, anns
-
-
-def update_review_html_annotations(
-    html_text: str,
-    annotations: list[dict[str, Any]],
-    *,
-    ai_conversation_id: str | None = None,
-) -> str:
-    payload = _safe_json_for_script(annotations)
-    if not _ANN_SCRIPT_RE.search(html_text):
-        raise ValueError("Not a litkit review HTML file (missing annotations script block).")
-    out = _ANN_SCRIPT_RE.sub(lambda m: f"{m.group(1)}\n{payload}\n{m.group(3)}", html_text, count=1)
-    if ai_conversation_id and _META_SCRIPT_RE.search(out):
-        meta, _ = extract_review_html_state(out)
-        if meta.get("ai_conversation_id") != ai_conversation_id:
-            meta["ai_conversation_id"] = ai_conversation_id
-            meta_payload = _safe_json_for_script(meta)
-            out = _META_SCRIPT_RE.sub(lambda m: f"{m.group(1)}\n{meta_payload}\n{m.group(3)}", out, count=1)
-    return out
 
 
 def export_review_notes_markdown(meta: dict[str, Any], raw_anns: list[dict[str, Any]]) -> str:

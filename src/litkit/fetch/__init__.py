@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sys
+
+from .. import ablesci, access, downloader, epmc_supplements, supplements
 from ..search.openalex import oa_fetch
 from ..search.pubmed import fetch
-from .ablesci import (
+from ..ablesci import (
     AblesciRunner,
     AgentBrowserRunner,
     CommandRunner,
@@ -23,11 +26,11 @@ from .ablesci import (
     queue_status,
     select_runner,
 )
-from .access import discover_access
+from ..access import discover_access
 from .batch_pipeline import parse_pipeline_inputs, run_pipeline
-from .downloader import download_file, find_aria2c, find_cloudget, validate_pdf
-from .epmc_supplements import epmc_supplement
-from .supplements import discover_supplements
+from ..downloader import download_file, find_aria2c, find_cloudget, validate_pdf
+from ..epmc_supplements import epmc_supplement
+from ..supplements import discover_supplements
 
 __all__ = [
     "AblesciRunner",
@@ -59,3 +62,7 @@ __all__ = [
     "select_runner",
     "validate_pdf",
 ]
+
+# Preserve module identity for programs using the former nested import paths.
+for module in (ablesci, access, downloader, epmc_supplements, supplements):
+    sys.modules[f"{__name__}.{module.__name__.split('.')[-1]}"] = module

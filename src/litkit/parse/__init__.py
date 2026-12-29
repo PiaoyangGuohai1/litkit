@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..config import PDF_INSTALL_HINT
+
 
 class MissingPdfDependencyError(RuntimeError):
     """Raised when a PDF-only command is invoked without `[pdf]` extras installed."""
@@ -18,10 +20,10 @@ def require_pymupdf() -> Any:
     try:
         import pymupdf  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise MissingPdfDependencyError(
-            "PyMuPDF is required for PDF parsing. Install PDF extras: "
-            'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
-        ) from exc
+        raise MissingPdfDependencyError(f"PyMuPDF is required for PDF parsing. {PDF_INSTALL_HINT}") from exc
+    # Some PyMuPDF versions print a layout suggestion on the first find_tables() call.
+    if hasattr(pymupdf, "no_recommend_layout"):
+        pymupdf.no_recommend_layout()
     return pymupdf
 
 

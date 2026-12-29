@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan repository files to verify zero personal identifiers, private paths, or leaked credentials."""
+"""Scan the distributable Litkit package to verify zero personal identifiers, private paths, or leaked credentials."""
 
 from __future__ import annotations
 
@@ -40,10 +40,14 @@ _ALLOWED_DOC_USERS = frozenset(
 _USER_HOME_PATH_RE = re.compile(r"/(?:Users|home)/([A-Za-z0-9._-]+)(?:/|\b)")
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
+_SECRET_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|sk-|AKIA|AIza)[a-zA-Z0-9_-]{16,}"
+    r"|(?i:\b(?:api[_-]?key|access_token|password|secret)\s*[:=]\s*['\"]?[\w+/.-]{16,})"
+)
 _IGNORED_DIR_NAMES = frozenset(
     {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"}
 )
-_IGNORED_FILE_NAMES = frozenset({".DS_Store", "secrets.env"})
+_IGNORED_FILE_NAMES = frozenset({".DS_Store"})
 
 
 def _digest_window(text_lower: str) -> str:
@@ -53,28 +57,17 @@ def _digest_window(text_lower: str) -> str:
 def iter_repo_files(root: Path) -> list[Path]:
     resolved_root = root.resolve()
     if (resolved_root / ".git").exists():
-        proc = subprocess.run(
-            ["git", "-C", str(resolved_root), "ls-files", "--cached", "--others", "--exclude-standard"],
-            check=False,
-            capture_output=True,
-            text=True,
+        names = subprocess.check_output(
+            ["git", "-C", str(resolved_root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             timeout=15,
         )
-        if proc.returncode == 0:
-            files = []
-            for rel in sorted(set(proc.stdout.splitlines())):
-                if not rel.strip():
-                    continue
-                p = resolved_root / rel
-                if p.is_file() and p.name not in _IGNORED_FILE_NAMES and not p.name.endswith(".env"):
-                    files.append(p)
-            return files
+        return [resolved_root / os.fsdecode(name) for name in names.split(b"\0") if name]
 
     walked: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(resolved_root):
         dirnames[:] = [d for d in sorted(dirnames) if d not in _IGNORED_DIR_NAMES and not d.endswith(".egg-info")]
         for fname in sorted(filenames):
-            if fname in _IGNORED_FILE_NAMES or fname.endswith((".pyc", ".pyo", ".env")):
+            if fname in _IGNORED_FILE_NAMES or fname.endswith((".pyc", ".pyo")):
                 continue
             fpath = Path(dirpath) / fname
             if fpath.is_file():
@@ -105,8 +98,10 @@ def scan_line(line: str, *, rel_name: str = "") -> list[str]:
     for m in _USER_HOME_PATH_RE.finditer(line):
         uname = m.group(1)
         if uname.lower() not in _ALLOWED_DOC_USERS:
-            findings.append(f"hardcoded user path '/Users/{uname}' or '/home/{uname}'")
+            findings.append("hardcoded user home path")
 
+    if _SECRET_RE.search(line):
+        findings.append("possible embedded credential")
     if _PRIVATE_KEY_RE.search(line):
         findings.append("PEM private key header detected")
 
@@ -118,10 +113,18 @@ def scan_repository(root: Path) -> tuple[int, list[str]]:
     violations: list[str] = []
     for fpath in files:
         rel_str = str(fpath.relative_to(root.resolve()))
+        if fpath.is_symlink() or not fpath.is_file() or fpath.name.endswith(".env"):
+            violations.append(f"{rel_str}: unexpected link or environment file")
+            continue
         raw = fpath.read_bytes()
         if b"\x00" in raw:
+            violations.append(f"{rel_str}: unexpected binary file")
             continue
-        text = raw.decode("utf-8", errors="replace")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            violations.append(f"{rel_str}: unexpected binary file")
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             if not line.strip():
                 continue
@@ -132,10 +135,13 @@ def scan_repository(root: Path) -> tuple[int, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify zero personal identifiers or leaked secrets.")
-    parser.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
+    root = Path(__file__).resolve().parents[1]
+    parser.add_argument("--root", default=root / "litkit" if (root / "scripts/public-files.txt").exists() else root)
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     count, violations = scan_repository(root)
+    if not count:
+        parser.error("No files to scan")
     if violations:
         sys.stderr.write(f"FAILED: {len(violations)} violation(s) across {count} files:\n")
         for v in violations:

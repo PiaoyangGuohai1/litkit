@@ -36,6 +36,7 @@ DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
 DEFAULT_LLM_TIMEOUT_SECONDS = 60.0
 DEFAULT_TRANSLATE_WORKERS = 4
 DEFAULT_ABLESCI_SESSION = "litkit-ablesci"
+PDF_INSTALL_HINT = 'In the Litkit source directory run uv tool install --editable ".[pdf]" --python 3.12'
 
 
 def default_config_path(home: Path | None = None) -> Path:
@@ -252,6 +253,8 @@ def load_config(
 
     # Shelf
     raw_shelf_dir: str | Path = shelf_tbl.get("dir") or default_shelf_dir(base_home)
+    if env_map.get("PAPER_LIBRARY_DIR", "").strip():
+        raw_shelf_dir = os.path.expandvars(env_map["PAPER_LIBRARY_DIR"].strip())
     if env_map.get("LITKIT_SHELF_DIR", "").strip():
         raw_shelf_dir = os.path.expandvars(env_map["LITKIT_SHELF_DIR"].strip())
     if shelf_dir is not None:
@@ -568,6 +571,21 @@ def update_ablesci_config(
     return cfg.config_path, updated
 
 
+def describe() -> dict[str, Any]:
+    """Report the installed release without reading credentials or user configuration."""
+    missing = [name for name in ("pymupdf", "PIL") if importlib.util.find_spec(name) is None]
+    return {
+        "package": "litkit",
+        "version": __version__,
+        "build_id": f"litkit-{__version__}",
+        "capabilities": [
+            "search", "openalex-search", "lib.harvest.refresh", "fetch", "pipeline",
+            "ingest", "shelf", "translate", "litkit.notes/v1", "mcp", "mcp.search", "mcp.legacy",
+        ],
+        "missing": {"pdf": missing} if missing else {},
+    }
+
+
 def run_doctor(
     *,
     config_path: str | Path | None = None,
@@ -579,8 +597,10 @@ def run_doctor(
     env_map = os.environ if env is None else env
     cfg = load_config(config_path=config_path, shelf_dir=shelf_dir, env=env_map, home=home)
 
-    pymupdf_ok = importlib.util.find_spec("pymupdf") is not None
-    pillow_ok = importlib.util.find_spec("PIL") is not None
+    release = describe()
+    missing_pdf = release["missing"].get("pdf", [])
+    pymupdf_ok = "pymupdf" not in missing_pdf
+    pillow_ok = "PIL" not in missing_pdf
 
     cfg_mode = None
     if cfg.config_path.is_file():
@@ -623,11 +643,7 @@ def run_doctor(
             "pymupdf": pymupdf_ok,
             "pillow": pillow_ok,
             "ready": pymupdf_ok and pillow_ok,
-            "install_hint": (
-                ""
-                if (pymupdf_ok and pillow_ok)
-                else 'uv tool install "litkit[pdf] @ git+https://github.com/PiaoyangGuohai1/litkit"'
-            ),
+            "install_hint": "" if pymupdf_ok and pillow_ok else PDF_INSTALL_HINT,
         },
         "downloaders": {
             "cloudget": bool(shutil.which("cloudget")),
@@ -677,6 +693,6 @@ def run_doctor(
 
     return {
         "ok": bool(checks["python"]["ok"]),
-        "version": __version__,
+        **release,
         "checks": checks,
     }

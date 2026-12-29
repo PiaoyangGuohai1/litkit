@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import LitkitConfig, load_config
 from .fetch import batch_pipeline
+from .fetch.batch_pipeline import parse_pipeline_inputs, run_pipeline
 from .parse import (
     build_and_ingest_paper_html,
     build_paper_html,
@@ -211,6 +212,7 @@ def ingest_target(
         source_for_html,
         paper_key=paper_id,
         md_path=md_path,
+        metadata=parse_info.get("metadata"),
         shelf_dir=cfg.shelf.dir,
         en_only=en_only,
         translate_live=do_translate,

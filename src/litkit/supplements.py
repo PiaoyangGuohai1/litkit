@@ -16,8 +16,19 @@ import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
-from ..search import http as search_http
-from . import downloader
+try:
+    from . import client, downloader
+    from .access import _doi
+except ImportError:
+    import importlib.util
+
+    import client
+    from access import _doi
+
+    # File-based callers can supply a client without adding this directory to sys.path.
+    _spec = importlib.util.spec_from_file_location(f"{__name__}_downloader", Path(__file__).with_name("downloader.py"))
+    downloader = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(downloader)
 
 HOSTS = {
     "www.nature.com",
@@ -27,6 +38,7 @@ HOSTS = {
     "link.springernature.com",
     "www.springer.com",
     "media.springernature.com",
+    "static-content.springer.com",
     "static-content.springer-cdn.com",
     "zenodo.org",
     "api.crossref.org",
@@ -36,7 +48,11 @@ NATURE_HOSTS = {"www.nature.com", "nature.com"}
 NATURE_IDP = "idp.nature.com"
 SPRINGER_IDP = "idp.springer.com"
 SPRINGER_HOSTS = {"link.springer.com", "link.springernature.com"}
-SUPPLEMENT_HOSTS = {"media.springernature.com", "static-content.springer-cdn.com"}
+SUPPLEMENT_HOSTS = {
+    "media.springernature.com",
+    "static-content.springer.com",
+    "static-content.springer-cdn.com",
+}
 ELSEVIER_CDN = "ars.els-cdn.com"
 CROSSREF_API = "https://api.crossref.org/works/"
 ELSEVIER_EXTS = ("pdf", "xlsx", "zip", "csv", "tsv")
@@ -223,8 +239,8 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
 def _get(url: str, limit: int = MAX_BYTES, *, validator=None) -> tuple[bytes, str]:
     if not _safe_url(url) or (validator and not validator(url)):
         raise ValueError("URL outside material source")
-    request = urllib.request.Request(url, headers={"User-Agent": search_http.USER_AGENT, "Accept": "*/*"})
-    handlers: list[object] = [_Redirect(validator, url)]
+    request = urllib.request.Request(url, headers={"User-Agent": client.USER_AGENT, "Accept": "*/*"})
+    handlers: list[object] = [*client.proxy_handlers(), _Redirect(validator, url)]
     if _is_nature_main_pdf(url) or _is_springer_handshake_origin(url):
         handlers.append(urllib.request.HTTPCookieProcessor())
     with urllib.request.build_opener(*handlers).open(request, timeout=60) as response:
@@ -251,10 +267,11 @@ def _head(url: str, timeout: float = 15.0) -> tuple[int, str, int | None]:
     if not _safe_url(url) or parsed.hostname != ELSEVIER_CDN:
         raise ValueError("HEAD probe outside Elsevier OA CDN")
     request = urllib.request.Request(
-        url, method="HEAD", headers={"User-Agent": search_http.USER_AGENT, "Accept": "*/*"}
+        url, method="HEAD", headers={"User-Agent": client.USER_AGENT, "Accept": "*/*"}
     )
     opener = urllib.request.build_opener(
-        _Redirect(lambda u: urllib.parse.urlsplit(u).hostname == ELSEVIER_CDN, url)
+        *client.proxy_handlers(),
+        _Redirect(lambda u: urllib.parse.urlsplit(u).hostname == ELSEVIER_CDN, url),
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -344,25 +361,87 @@ def _kind(label: str) -> str:
     return "supplementary_material"
 
 
+_ALLOWED_SCIENTIFIC_SUFFIXES = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".xml",
+        ".json",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".h5",
+        ".h5ad",
+        ".rds",
+        ".rdata",
+        ".parquet",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".ppt",
+        ".pptx",
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".tif",
+        ".tiff",
+        ".svg",
+        ".py",
+        ".r",
+        ".sh",
+    }
+)
+
+
 def _validate(body: bytes, name: str, content_type: str) -> None:
-    if not body or "html" in content_type or body.lstrip()[:50].lower().startswith((b"<!doctype html", b"<html")):
+    if not body or "html" in content_type.lower() or body.lstrip()[:50].lower().startswith((b"<!doctype html", b"<html")):
         raise ValueError("empty file or HTML response")
     suffix = Path(name).suffix.lower()
     if suffix == ".pdf":
         if not body.startswith(b"%PDF-") or b"%%EOF" not in body[-4096:]:
             raise ValueError("invalid or truncated PDF")
-    elif suffix in {".zip", ".xlsx"}:
+    elif suffix in {".zip", ".xlsx", ".docx", ".pptx"}:
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             names = archive.namelist()
             if not names or (suffix == ".xlsx" and "[Content_Types].xml" not in names):
-                raise ValueError("invalid ZIP/XLSX directory")
+                raise ValueError("invalid ZIP/OOXML archive")
     elif suffix in {".csv", ".tsv"}:
         text = body.decode("utf-8-sig")
         rows = csv.reader(io.StringIO(text), delimiter="\t" if suffix == ".tsv" else ",")
         if not any(rows) or "\x00" in text:
             raise ValueError("invalid UTF-8 table")
+    elif suffix in {".gz", ".tgz"}:
+        if not body.startswith(b"\x1f\x8b"):
+            raise ValueError("invalid gzip header")
+    elif suffix == ".json":
+        json.loads(body.decode("utf-8-sig"))
+    elif suffix in _ALLOWED_SCIENTIFIC_SUFFIXES:
+        return
     else:
         raise ValueError(f"unsupported file type: {suffix}")
+
+
+def _resolve_zenodo_record(resource_doi: str) -> tuple[str, str, dict]:
+    """Fetch a Zenodo record accepting both versioned DOIs and concept DOIs."""
+    api = f"https://zenodo.org/api/records/{resource_doi.rsplit('.', 1)[1]}"
+    body, _ = _get(api, 8 * 1024 * 1024)
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+        raise ValueError("Zenodo response lacks a files list")
+    metadata = data.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("invalid Zenodo metadata")
+    actual_doi = str(data.get("doi", "")).lower()
+    concept_doi = str(data.get("conceptdoi", "")).lower()
+    accepted = {d for d in (actual_doi, concept_doi) if d}
+    if resource_doi.lower() not in accepted:
+        raise ValueError("Zenodo DOI mismatch")
+    resolved_doi = actual_doi or resource_doi.lower()
+    resolved_api = f"https://zenodo.org/api/records/{resolved_doi.rsplit('.', 1)[1]}"
+    return resolved_doi, resolved_api, data
 
 
 def _extract_elsevier_pii(message: dict) -> str | None:
@@ -403,7 +482,7 @@ def _download_material_bytes(url: str, *, validator, use_accelerator: bool) -> t
             res = downloader.download_file(
                 url,
                 staged,
-                headers={"User-Agent": search_http.USER_AGENT},
+                headers={"User-Agent": client.USER_AGENT},
                 prefer_cloudget=True,
                 prefer_aria2c=True,
                 fallback_urllib=False,
@@ -434,23 +513,23 @@ def discover_supplements(
     }
     records: list[dict] = []
     errors: list[str] = []
-    doi = (search_http.clean_doi(identifier) or "").lower()
+    doi = (_doi(identifier) or "").lower()
     direct_zenodo = re.fullmatch(r"10\.5281/zenodo\.(\d+)", doi)
     is_elsevier = ELSEVIER_DOI.fullmatch(doi) is not None
     if not (is_elsevier or re.fullmatch(r"10\.(?:1038|1007)/[a-z0-9._();+-]+|10\.5281/zenodo\.\d+", doi)):
-        return search_http.make_result(
+        return client._result(
             status="error",
-            error=search_http.make_error(
+            error=client._error(
                 "INVALID_ARGUMENT",
                 "supported inputs are Springer/Nature, Elsevier OA (10.1016/), or Zenodo DOIs",
             ),
             query_parameters=params,
         )
-    selected = {(search_http.clean_doi(value) or "").lower() for value in (zenodo_dois or [])}
+    selected = {(_doi(value) or "").lower() for value in (zenodo_dois or [])}
     if any(not re.fullmatch(r"10\.5281/zenodo\.\d+", value) for value in selected) or (download and not outdir):
-        return search_http.make_result(
+        return client._result(
             status="error",
-            error=search_http.make_error(
+            error=client._error(
                 "INVALID_ARGUMENT",
                 "download requires outdir; Zenodo filters must be Zenodo DOIs",
             ),
@@ -464,9 +543,9 @@ def discover_supplements(
         elif not parsed.scheme:
             directory = Path(outdir)
         else:
-            return search_http.make_result(
+            return client._result(
                 status="error",
-                error=search_http.make_error("INVALID_ARGUMENT", "outdir must be a local path or local file URI"),
+                error=client._error("INVALID_ARGUMENT", "outdir must be a local path or local file URI"),
                 query_parameters=params,
             )
         directory = directory.resolve()
@@ -540,7 +619,7 @@ def discover_supplements(
             body, _ = _get(page_url, 8 * 1024 * 1024)
             page = _Page()
             page.feed(body.decode("utf-8"))
-            if (search_http.clean_doi(page.doi) or "").lower() != doi:
+            if (_doi(page.doi) or "").lower() != doi:
                 raise ValueError("publisher page DOI missing or mismatched")
             if page.pdf:
                 add(urllib.parse.urljoin(page_url, page.pdf), "Main article", "main_article", page_url)
@@ -562,16 +641,9 @@ def discover_supplements(
                 continue
             api = f"https://zenodo.org/api/records/{resource_doi.rsplit('.', 1)[1]}"
             try:
-                body, _ = _get(api, 8 * 1024 * 1024)
-                data = json.loads(body)
-                if not isinstance(data, dict) or not isinstance(data.get("files"), list):
-                    raise ValueError("Zenodo response lacks a files list")
+                resolved_doi, resolved_api, data = _resolve_zenodo_record(resource_doi)
                 metadata = data.get("metadata") or {}
-                if not isinstance(metadata, dict):
-                    raise ValueError("invalid Zenodo metadata")
                 title = str(metadata.get("title", ""))
-                if str(data.get("doi", "")).lower() != resource_doi:
-                    raise ValueError("Zenodo DOI mismatch")
                 for item in data["files"]:
                     if (
                         not isinstance(item, dict)
@@ -584,7 +656,7 @@ def discover_supplements(
                     if zenodo_files and name not in zenodo_files:
                         continue
                     kind = "source_data" if "source data" in (title + " " + name).lower() else "associated_data"
-                    if add(item["links"]["self"], name, kind, api, resource_doi, item.get("size")):
+                    if add(item["links"]["self"], name, kind, resolved_api, resolved_doi, item.get("size")):
                         found_files.add(name)
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
                 errors.append(f"{api}: {exc}")
@@ -639,15 +711,15 @@ def discover_supplements(
                 errors.append(f"{record['source_url']}: {exc}")
         if directory:
             try:
-                search_http.append_manifest(str(directory), {"channel": "literature_supplement_discover", **record})
+                client._append_manifest(str(directory), {"channel": "literature_supplement_discover", **record})
             except OSError as exc:
                 errors.append(f"manifest: {exc}")
                 break
     database = "Elsevier OA (Crossref + ars.els-cdn.com)" if is_elsevier else "Springer/Nature + Zenodo"
-    result = search_http.make_result(
+    result = client._result(
         status="error" if errors else ("ok" if records else "empty"),
         records=records,
-        error=search_http.make_error("MATERIALS_INCOMPLETE", "; ".join(errors)) if errors else None,
+        error=client._error("MATERIALS_INCOMPLETE", "; ".join(errors)) if errors else None,
         source_url=page_url,
         query_parameters=params,
         database=database,

@@ -15,9 +15,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from ..config import LitkitConfig, load_config
-from ..search.http import USER_AGENT, redact_url
+if __package__:
+    from .client import proxy_handlers
+    from .config import LitkitConfig, load_config
 
+USER_AGENT = "litkit"
 DEFAULT_TIMEOUT = 180.0
 DEFAULT_MAX_BYTES = 128 * 1024 * 1024
 DEFAULT_CONNECTIONS = 8
@@ -27,6 +29,11 @@ _STOP_WORDS = {
     "a", "an", "the", "of", "for", "in", "on", "and", "to", "with",
     "by", "from", "via", "using", "at", "into", "is", "are", "as", "that",
 }
+
+
+def redact_url(url: str) -> str:
+    """Redact sensitive query parameters (api_key, token) before writing logs or manifests."""
+    return re.sub(r"([?&](?:api_key|token)=)[^&]+", r"\1***", url, flags=re.I)
 
 
 def find_cloudget() -> str | None:
@@ -174,18 +181,15 @@ def _download_with_urllib(
     allow_redirects: bool,
     config: LitkitConfig | None = None,
 ) -> tuple[bool, int | None, str, int | None, str | None]:
-    cfg = config or load_config()
     req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    handlers: list[Any] = []
+    handlers = proxy_handlers(config or load_config()) if __package__ else []
+    if not __package__ and config and config.network.proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": config.network.proxy, "https": config.network.proxy}))
     if not allow_redirects:
         handlers.append(_NoRedirect())
-    if cfg.network.proxy:
-        handlers.append(
-            urllib.request.ProxyHandler({"http": cfg.network.proxy, "https": cfg.network.proxy})
-        )
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:

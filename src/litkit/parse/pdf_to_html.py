@@ -35,6 +35,7 @@ from ..translate.blocks import Block as TransBlock
 from ..translate.blocks import parse_blocks
 from ..translate.translator import translate_blocks
 from . import require_pymupdf
+from .jats_to_md import read_draft_metadata
 from .pdf_to_md import convert_pdf_to_md
 
 _FIG_CAPTION_RE = re.compile(
@@ -577,6 +578,8 @@ def build_paper_html(
     md_path: Path | None = None,
     out_path: Path | None = None,
     paper_id: str = "",
+    title: str | None = None,
+    doi: str = "",
     en_only: bool = False,
     translate_live: bool = False,
     workers: int | None = None,
@@ -620,14 +623,17 @@ def build_paper_html(
     placed_fig_keys: set[str] = set()
     md_base_dir = (used_md_path or pdf_path).parent
 
-    title = pdf_path.parent.name if pdf_path.name in {"paper.pdf", "draft.md"} else pdf_path.stem
+    if title is None and has_pdf:
+        title = extract_pdf_biblio_info(pdf_path, md_text, paper_id)["title"]
     title_zh = ""
     for b in dz_blocks[:5]:
         if b.kind == "heading":
-            title = re.sub(r"^#{1,6}\s+", "", b.text).strip()
+            title = title or re.sub(r"^#{1,6}\s+", "", b.text).strip()
             if zh_map.get(b.index):
                 title_zh = re.sub(r"^#{1,6}\s+", "", zh_map[b.index]).strip()
             break
+    if not title:
+        title = pdf_path.parent.name if pdf_path.name in {"paper.pdf", "draft.md"} else pdf_path.stem
 
     abstract_zh = ""
     for i, b in enumerate(dz_blocks[:30]):
@@ -761,6 +767,7 @@ def build_paper_html(
     meta = ReviewMeta(
         paper_id=paper_id,
         title=title,
+        doi=normalize_doi(doi),
         subtitle=str(src_display),
         source_path=str(src_display),
         source_format="pdf" if has_pdf else "markdown",
@@ -798,6 +805,7 @@ def build_and_ingest_paper_html(
     *,
     paper_key: str = "",
     md_path: Path | None = None,
+    metadata: dict[str, str] | None = None,
     local_link_path: Path | None = None,
     shelf_dir: Path | None = None,
     en_only: bool = False,
@@ -817,11 +825,24 @@ def build_and_ingest_paper_html(
     s_dir = get_shelf_dir(shelf_dir, config=cfg)
     md_text, used_md_path = _ensure_draft_markdown(pdf_path, md_path)
     bib = extract_pdf_biblio_info(pdf_path, md_text=md_text, paper_key=paper_key)
+    if metadata is None and pdf_path.suffix.lower() in {".md", ".markdown"}:
+        metadata = read_draft_metadata(md_text)
+    if metadata:
+        for key in ("title", "authors", "first_author", "year", "venue", "doi"):
+            bib[key] = bib[key] or metadata.get(key, "")
 
-    canonical_id, _ = resolve_shelf_identity(
+    # Fallback titles distinguish sources when generating an ID, but must not
+    # replace an existing bibliographic title when the new file lacks one.
+    identity_title = bib["title"]
+    if not identity_title:
+        heading = re.search(r"^# (.+)$", md_text, re.M)
+        identity_title = heading.group(1).strip() if heading else pdf_path.stem
+
+    canonical_id, existing = resolve_shelf_identity(
         preferred_id=bib["preferred_id"],
+        source_path=pdf_path,
         doi=bib["doi"],
-        title=bib["title"],
+        title=identity_title,
         first_author=bib["first_author"],
         year=bib["year"],
         venue=bib["venue"],
@@ -845,6 +866,8 @@ def build_and_ingest_paper_html(
         md_path=used_md_path or md_path,
         out_path=shelf_html_p,
         paper_id=canonical_id,
+        title=bib["title"] or (existing.title if existing else ""),
+        doi=bib["doi"] or (existing.doi if existing else ""),
         en_only=en_only,
         translate_live=translate_live,
         workers=workers,
@@ -854,10 +877,9 @@ def build_and_ingest_paper_html(
         config=cfg,
     )
 
-    final_title = bib["title"] or res["title"]
     rec = register_ingested_paper(
         paper_id=canonical_id,
-        title=final_title,
+        title=res["title"],
         title_zh=res.get("title_zh", ""),
         authors=bib["authors"],
         year=bib["year"],
@@ -883,6 +905,11 @@ def build_and_ingest_paper_html(
 
     clean_res = {k: v for k, v in res.items() if k not in {"md_text", "annotations"}}
     clean_res["paper_id"] = rec.paper_id
+    clean_res["title"] = rec.title
+    clean_res["authors"] = rec.authors
+    clean_res["year"] = rec.year
+    clean_res["venue"] = rec.venue
+    clean_res["doi"] = rec.doi
     clean_res["shelf_dir"] = str(s_dir)
     clean_res["html_path"] = str(shelf_html_p)
     clean_res["symlink_path"] = str(link_p) if link_p.is_symlink() else ""

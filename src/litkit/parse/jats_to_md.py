@@ -251,7 +251,10 @@ def convert_xml_text(xml_text: str, source_label: str = "fulltext.xml") -> tuple
     except ET.ParseError as exc:
         return None, {"status": "error", "error": {"message": f"XML parse error: {exc}"}}
 
-    body = _find_one(root, "body")
+    article = _find_one(root, "article")
+    if article is None:
+        article = root
+    body = next((el for el in article if _local(el.tag) == "body"), None)
     if body is None:
         return None, {"status": "no_body"}
 
@@ -261,22 +264,23 @@ def convert_xml_text(xml_text: str, source_label: str = "fulltext.xml") -> tuple
     if body_chars < MIN_BODY_CHARS:
         return None, {"status": "no_body"}
 
-    title_el = _find_one(root, "article-title")
-    title = _clean_ws(_inline(title_el)) if title_el is not None else "Untitled"
-    journal_el = _find_one(root, "journal-title")
+    # A sub-article (e.g. peer review) has its own front matter and DOI.
+    front = next((el for el in article if _local(el.tag) in {"front", "article-meta"}), None)
+    title_el = _find_one(front, "article-title") if front is not None else None
+    title = _clean_ws(_inline(title_el)) if title_el is not None else ""
+    journal_el = _find_one(front, "journal-title") if front is not None else None
     journal = _clean_ws(_inline(journal_el)) if journal_el is not None else ""
 
     ids: dict[str, str] = {}
-    for el in root.iter():
-        if _local(el.tag) == "article-id":
+    year = ""
+    if front is not None:
+        article_meta = next((el for el in front if _local(el.tag) == "article-meta"), front)
+        for el in _direct_children(article_meta, "article-id"):
             k = (el.get("pub-id-type") or "").lower()
             v = (el.text or "").strip()
             if k and v and k not in ids:
                 ids[k] = v
 
-    year = ""
-    front = _find_one(root, "front")
-    if front is not None:
         for pd in front.iter():
             if _local(pd.tag) == "pub-date":
                 y_el = _find_one(pd, "year")
@@ -311,13 +315,14 @@ def convert_xml_text(xml_text: str, source_label: str = "fulltext.xml") -> tuple
         meta_bits.append(f"**PMID**: {ids['pmid']}")
     meta_bits.append("**Source**: JATS XML")
 
+    display_title = title or Path(source_label).stem or "Untitled"
     out: list[str] = [
         f"<!-- {ENGINE}; source={source_label}; date={date.today().isoformat()} -->",
-        f"# {title}",
+        f"# {display_title}",
         "",
     ]
+    au_line = ", ".join(authors[:12]) + (", et al." if len(authors) > 12 else "")
     if authors:
-        au_line = ", ".join(authors[:12]) + (", et al." if len(authors) > 12 else "")
         out += [f"**Authors**: {au_line}", ""]
     out += ["> " + " | ".join(meta_bits), ""]
 
@@ -355,11 +360,39 @@ def convert_xml_text(xml_text: str, source_label: str = "fulltext.xml") -> tuple
     md_text = "\n".join(out).strip() + "\n"
     return md_text, {
         "status": "ok",
+        "metadata": {
+            "title": title,
+            "first_author": authors[0] if authors else "",
+            "authors": au_line,
+            "year": year,
+            "venue": journal,
+            "doi": ids.get("doi", ""),
+        },
         "chars": len(md_text),
         "sections": max(1, sections_counter[0]),
         "replacement_chars": md_text.count("\ufffd"),
         "draft": True,
         "engine": ENGINE,
+    }
+
+
+def read_draft_metadata(md_text: str) -> dict[str, str]:
+    """Recover the header of a previously converted JATS draft without scanning its body."""
+    if not md_text.startswith(f"<!-- {ENGINE};"):
+        return {}
+    header, marker, _ = md_text.partition("**Source**: JATS XML")
+    if not marker:
+        return {}
+    fields = dict(re.findall(r"\*\*(Authors|Journal|Year|DOI)\*\*: ([^|\n]+)", header))
+    authors = fields.get("Authors", "").strip()
+    title = re.search(r"^# (.+)$", header, re.M)
+    return {
+        "title": title.group(1).strip() if title else "",
+        "authors": authors,
+        "first_author": authors.partition(",")[0],
+        "year": fields.get("Year", "").strip(),
+        "venue": fields.get("Journal", "").strip(),
+        "doi": fields.get("DOI", "").strip(),
     }
 
 

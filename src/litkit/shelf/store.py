@@ -26,9 +26,8 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,6 +36,12 @@ from ..config import DEFAULT_CATEGORIES, DEFAULT_SHELF_PORT, LitkitConfig, load_
 from ..llm import chat_completion, llm_status
 from .ai_bridge import ai_status, stream_ai_interpretation
 from .markdown_blocks import parse_markdown_blocks
+from .paper_index import (
+    INDEX_COLUMNS, PaperRecord, _clean_tsv_cell, doi_dedup_key, format_projects_field, identify_paper,
+    normalize_doi, now_iso_minute, parse_projects_field, parse_semicolon_list, read_shelf_index,
+    sanitize_paper_id, today_str, write_shelf_index,
+)
+from .paper_notes import annotation_update, merge_annotations, replace_text, save_annotations
 from .review_html import (
     ReviewBlock,
     ReviewMeta,
@@ -46,46 +51,11 @@ from .review_html import (
     extract_review_html_state,
     render_math_safe_block_html,
     render_review_html,
-    update_review_html_annotations,
     upgrade_review_html_shell,
 )
 
-INDEX_COLUMNS = [
-    "paper_id",
-    "title",
-    "title_zh",
-    "authors",
-    "year",
-    "venue",
-    "doi",
-    "category",
-    "tags",
-    "one_liner",
-    "remark",
-    "status",
-    "has_bilingual",
-    "figures_count",
-    "notes_count",
-    "projects",
-    "symlinks",
-    "source_pdf",
-    "added_at",
-    "updated_at",
-]
-
 _CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff])")
-_DOI_CLEAN_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
-_BIORXIV_VER_RE = re.compile(r"(10\.(?:1101|64898)/[0-9.]+)v\d+$", re.I)
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _CATALOG_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
-
-
-def now_iso_minute() -> str:
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
-
-
-def today_str() -> str:
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
 
 
 def get_shelf_dir(explicit: str | Path | None = None, *, config: LitkitConfig | None = None) -> Path:
@@ -93,32 +63,6 @@ def get_shelf_dir(explicit: str | Path | None = None, *, config: LitkitConfig | 
         return Path(explicit).expanduser().resolve()
     cfg = config or load_config()
     return cfg.shelf.dir.expanduser().resolve()
-
-
-def _clean_tsv_cell(val: Any) -> str:
-    if val is None:
-        return ""
-    return re.sub(r"[\t\r\n]+", " ", str(val)).strip()
-
-
-def normalize_doi(raw: str) -> str:
-    s = _clean_tsv_cell(raw)
-    if not s:
-        return ""
-    return _DOI_CLEAN_RE.sub("", s).strip().rstrip(".,;)")
-
-
-def doi_dedup_key(raw: str) -> str:
-    d = normalize_doi(raw).lower()
-    if not d:
-        return ""
-    m = _BIORXIV_VER_RE.match(d)
-    return m.group(1) if m else d
-
-
-def sanitize_paper_id(raw: str) -> str:
-    cleaned = _SAFE_ID_RE.sub("_", raw.strip()).strip("_.")
-    return cleaned[:120] or f"Paper_{int(time.time())}"
 
 
 def _format_file_size(size_bytes: int) -> str:
@@ -133,86 +77,6 @@ def _format_file_size(size_bytes: int) -> str:
 
 def _natural_sort_key(name: str) -> list[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
-
-
-@dataclass
-class PaperRecord:
-    paper_id: str
-    title: str = ""
-    title_zh: str = ""
-    authors: str = ""
-    year: str = ""
-    venue: str = ""
-    doi: str = ""
-    category: str = "General"
-    tags: str = ""
-    one_liner: str = ""
-    remark: str = ""
-    status: str = "unread"  # unread | reading | annotated | starred
-    has_bilingual: str = "0"
-    figures_count: str = "0"
-    notes_count: str = "0"
-    projects: str = ""
-    symlinks: str = ""
-    source_pdf: str = ""
-    added_at: str = field(default_factory=today_str)
-    updated_at: str = field(default_factory=now_iso_minute)
-
-    def to_tsv_row(self) -> dict[str, str]:
-        d = asdict(self)
-        return {col: _clean_tsv_cell(d.get(col, "")) for col in INDEX_COLUMNS}
-
-    @classmethod
-    def from_tsv_row(cls, row: dict[str, str]) -> "PaperRecord":
-        kwargs = {col: _clean_tsv_cell(row.get(col, "")) for col in INDEX_COLUMNS}
-        if not kwargs.get("category"):
-            kwargs["category"] = "General"
-        if not kwargs.get("status"):
-            kwargs["status"] = "annotated" if int(kwargs.get("notes_count") or "0") > 0 else "unread"
-        return cls(**kwargs)
-
-
-def parse_projects_field(raw: str) -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for part in (raw or "").split(";"):
-        part = part.strip()
-        if not part:
-            continue
-        if ":" in part:
-            name, path = part.split(":", 1)
-        else:
-            p = Path(part)
-            name, path = p.name, str(p)
-        name, path = name.strip(), path.strip()
-        if path and path not in seen:
-            seen.add(path)
-            out.append({"name": name or Path(path).name, "path": path})
-    return out
-
-
-def format_projects_field(items: list[dict[str, str]]) -> str:
-    seen: set[str] = set()
-    parts: list[str] = []
-    for it in items:
-        path = str(it.get("path") or "").strip()
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        name = str(it.get("name") or Path(path).name).strip()
-        parts.append(f"{name}:{path}")
-    return ";".join(parts)
-
-
-def parse_semicolon_list(raw: str) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for p in (raw or "").split(";"):
-        s = p.strip()
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
-    return out
 
 
 def discover_project_for_source(source_path: str | Path | None, shelf_dir: Path | None = None) -> dict[str, str] | None:
@@ -520,16 +384,7 @@ def ensure_shelf_layout(shelf_dir: Path | None = None, *, config: LitkitConfig |
 
 def load_shelf_records(shelf_dir: Path | None = None, *, config: LitkitConfig | None = None) -> list[PaperRecord]:
     s_dir = ensure_shelf_layout(shelf_dir, config=config)
-    idx_p = s_dir / "INDEX.tsv"
-    records: list[PaperRecord] = []
-    with idx_p.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        for row in reader:
-            pid = _clean_tsv_cell(row.get("paper_id", ""))
-            if not pid:
-                continue
-            records.append(PaperRecord.from_tsv_row(row))
-    return records
+    return read_shelf_index(s_dir / "INDEX.tsv")
 
 
 def save_shelf_records(
@@ -539,22 +394,7 @@ def save_shelf_records(
     config: LitkitConfig | None = None,
 ) -> None:
     s_dir = ensure_shelf_layout(shelf_dir, config=config)
-    idx_p = s_dir / "INDEX.tsv"
-    tmp_p = s_dir / ".INDEX.tsv.tmp"
-    sorted_recs = sorted(
-        records,
-        key=lambda r: (0 if r.status == "starred" else 1, r.updated_at or "", r.paper_id),
-    )
-    starred = [r for r in sorted_recs if r.status == "starred"][::-1]
-    others = [r for r in sorted_recs if r.status != "starred"][::-1]
-    ordered = starred + others
-
-    with tmp_p.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        for rec in ordered:
-            writer.writerow(rec.to_tsv_row())
-    tmp_p.replace(idx_p)
+    ordered = write_shelf_index(s_dir / "INDEX.tsv", records)
     render_shelf_index_markdown(ordered, s_dir, config=config)
 
 
@@ -595,7 +435,7 @@ def render_shelf_index_markdown(
             lines.append("")
 
     out_p = s_dir / "INDEX.md"
-    out_p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    replace_text(out_p, "\n".join(lines).rstrip() + "\n")
     return out_p
 
 
@@ -672,6 +512,7 @@ def rebuild_fts_index(
     db_p = get_fts_db_path(s_dir, config=cfg)
     conn = sqlite3.connect(str(db_p))
     try:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DROP TABLE IF EXISTS papers_fts")
         conn.execute(
             """
@@ -960,52 +801,17 @@ def sync_paper_annotations(
 ) -> dict[str, Any]:
     cfg = config or load_config()
     s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
-    html_p = s_dir / "html" / f"{paper_id}.html"
-    json_p = s_dir / "notes" / f"{paper_id}.json"
-    md_p = s_dir / "notes" / f"{paper_id}.md"
-
-    meta: dict[str, Any] = {"title": paper_id}
-    if html_p.is_file():
-        cur_html = html_p.read_text(encoding="utf-8")
-        meta, _ = extract_review_html_state(cur_html)
-        if write_html:
-            updated_html = update_review_html_annotations(cur_html, annotations, ai_conversation_id=ai_conversation_id)
-            html_p.write_text(updated_html, encoding="utf-8")
-
-    ts = now_iso_minute()
-    if annotations:
-        payload = {
-            "paper_id": paper_id,
-            "title": meta.get("title") or paper_id,
-            "updated_at": ts,
-            "ai_conversation_id": ai_conversation_id or meta.get("ai_conversation_id") or "",
-            "annotations": annotations,
-        }
-        json_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        md_p.write_text(export_review_notes_markdown(meta, annotations), encoding="utf-8")
-    else:
-        if json_p.is_file():
-            json_p.unlink()
-        if md_p.is_file():
-            md_p.unlink()
-
-    records = load_shelf_records(s_dir, config=cfg)
-    found = False
-    for rec in records:
-        if rec.paper_id == paper_id:
-            rec.notes_count = str(len(annotations))
-            rec.updated_at = ts
-            if len(annotations) > 0 and rec.status == "unread":
-                rec.status = "annotated"
-            elif len(annotations) == 0 and rec.status == "annotated":
-                rec.status = "reading"
-            found = True
-            break
-    if found:
-        save_shelf_records(records, s_dir, config=cfg)
-        rebuild_fts_index(records, s_dir, config=cfg)
-
-    return {"ok": True, "paper_id": paper_id, "saved": len(annotations), "html_path": str(html_p)}
+    with annotation_update(s_dir, paper_id):
+        records = load_shelf_records(s_dir, config=cfg)
+        rec = next((r for r in records if r.paper_id == paper_id), None)
+        result = save_annotations(
+            s_dir, paper_id, annotations, record=rec, render_markdown=export_review_notes_markdown,
+            ai_conversation_id=ai_conversation_id, write_html=write_html,
+        )
+        if rec:
+            save_shelf_records(records, s_dir, config=cfg)
+            rebuild_fts_index(records, s_dir, config=cfg)
+        return result
 
 
 def load_existing_shelf_annotations(
@@ -1016,58 +822,13 @@ def load_existing_shelf_annotations(
     config: LitkitConfig | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     s_dir = ensure_shelf_layout(shelf_dir, config=config)
-    merged: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    seen_sigs: set[tuple[Any, ...]] = set()
-    conv_id = ""
-
-    def absorb(anns: list[dict[str, Any]], cid: str = "") -> None:
-        nonlocal conv_id
-        if cid and not conv_id:
-            conv_id = cid
-        for a in anns:
-            if not isinstance(a, dict):
-                continue
-            aid = str(a.get("id") or "")
-            sig = (a.get("block_index"), a.get("quote"), a.get("note"), json.dumps(a.get("rect") or {}, sort_keys=True))
-            if (aid and aid in seen_ids) or sig in seen_sigs:
-                continue
-            if aid:
-                seen_ids.add(aid)
-            seen_sigs.add(sig)
-            merged.append(a)
-
-    json_p = s_dir / "notes" / f"{paper_id}.json"
-    if json_p.is_file():
-        try:
-            data = json.loads(json_p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                absorb(data.get("annotations") or [], str(data.get("ai_conversation_id") or ""))
-        except Exception:  # noqa: BLE001
-            pass
-
-    shelf_html = s_dir / "html" / f"{paper_id}.html"
-    if shelf_html.is_file():
-        try:
-            m, anns = extract_review_html_state(shelf_html.read_text(encoding="utf-8"))
-            absorb(anns, str(m.get("ai_conversation_id") or ""))
-        except Exception:  # noqa: BLE001
-            pass
-
-    for lp in legacy_html_paths or []:
-        if lp and lp.exists() and not lp.is_symlink() and lp.is_file():
-            try:
-                m, anns = extract_review_html_state(lp.read_text(encoding="utf-8"))
-                absorb(anns, str(m.get("ai_conversation_id") or ""))
-            except Exception:  # noqa: BLE001
-                pass
-
-    return merged, conv_id
+    return merge_annotations(s_dir, paper_id, legacy_html_paths)
 
 
 def resolve_shelf_identity(
     *,
     preferred_id: str = "",
+    source_path: Path | None = None,
     doi: str = "",
     title: str = "",
     first_author: str = "",
@@ -1077,38 +838,10 @@ def resolve_shelf_identity(
     config: LitkitConfig | None = None,
 ) -> tuple[str, PaperRecord | None]:
     records = load_shelf_records(shelf_dir, config=config)
-    d_key = doi_dedup_key(doi)
-    if d_key:
-        for r in records:
-            if doi_dedup_key(r.doi) == d_key:
-                return r.paper_id, r
-
-    if preferred_id:
-        clean_pref = sanitize_paper_id(preferred_id)
-        for r in records:
-            if r.paper_id.lower() == clean_pref.lower():
-                return r.paper_id, r
-        return clean_pref, None
-
-    surname = "Paper"
-    if first_author:
-        parts = [x for x in re.split(r"[\s,;]+", first_author.strip()) if x]
-        if parts:
-            surname = re.sub(r"[^A-Za-z0-9]", "", parts[-1]) or "Paper"
-    yr = re.sub(r"[^0-9]", "", year)[:4] or today_str()[:4]
-    words = [
-        w.capitalize()
-        for w in re.findall(r"[A-Za-z0-9]{3,}", title)
-        if w.lower() not in {"the", "and", "for", "with", "from", "into", "using", "via", "through"}
-    ]
-    short_title = "".join(words[:3])[:32] or "Study"
-    ven_short = "".join(w.capitalize() for w in re.findall(r"[A-Za-z0-9]+", venue))[:14]
-    cand = "_".join(x for x in (surname, yr, short_title, ven_short) if x)
-    clean_cand = sanitize_paper_id(cand)
-    for r in records:
-        if r.paper_id.lower() == clean_cand.lower():
-            return r.paper_id, r
-    return clean_cand, None
+    return identify_paper(
+        records, preferred_id=preferred_id, source_path=source_path, doi=doi, title=title,
+        first_author=first_author, year=year, venue=venue,
+    )
 
 
 def create_project_symlink(shelf_html_path: Path, link_path: Path) -> Path:
@@ -1313,20 +1046,24 @@ def export_notes_for_target(
     cfg = config or load_config()
     raw_target = str(target).strip()
     cand_path = Path(raw_target).expanduser()
+    s_dir = get_shelf_dir(shelf_dir, config=cfg)
     if cand_path.is_file() and cand_path.suffix.lower() in {".html", ".htm"}:
-        meta, anns = extract_review_html_state(cand_path.read_text(encoding="utf-8", errors="replace"))
-        md = export_review_notes_markdown(meta, anns)
-        return {
-            "ok": True,
-            "target": str(cand_path.resolve()),
-            "paper_id": str(meta.get("paper_id") or ""),
-            "title": str(meta.get("title") or cand_path.stem),
-            "notes_count": len(anns),
-            "annotations": anns,
-            "markdown": md,
-        }
+        resolved = cand_path.resolve()
+        if resolved.parent == s_dir / "html" and resolved.suffix == ".html":
+            raw_target = resolved.stem
+        else:
+            meta, anns = extract_review_html_state(cand_path.read_text(encoding="utf-8", errors="replace"))
+            md = export_review_notes_markdown(meta, anns)
+            return {
+                "ok": True,
+                "target": str(resolved),
+                "paper_id": str(meta.get("paper_id") or ""),
+                "title": str(meta.get("title") or cand_path.stem),
+                "notes_count": len(anns),
+                "annotations": anns,
+                "markdown": md,
+            }
 
-    s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
     records = load_shelf_records(s_dir, config=cfg)
     rec = next((r for r in records if r.paper_id == raw_target or r.paper_id.lower() == raw_target.lower()), None)
     pid = rec.paper_id if rec else raw_target
@@ -1344,6 +1081,8 @@ def export_notes_for_target(
     if html_p.is_file():
         html_meta, _ = extract_review_html_state(html_p.read_text(encoding="utf-8", errors="replace"))
         meta.update({k: v for k, v in html_meta.items() if v})
+    if rec and rec.title:
+        meta["title"] = rec.title
     md = export_review_notes_markdown(meta, anns)
     return {
         "ok": True,
@@ -1416,6 +1155,24 @@ def render_paper_guide_html(
     return render_review_html(r_blocks, meta, annotations=[]), target
 
 
+def _serves_shelf(port: int, directory: Path) -> bool:
+    # Loopback only. A redirect must never identify a different service as this shelf.
+    connection = HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        connection.request("GET", "/api/ping")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(1048576))
+        return (isinstance(data, dict) and data.get("ok") is True and data.get("mode") == "shelf"
+                and data.get("product") == "litkit" and isinstance(data.get("shelf_dir"), str)
+                and Path(data["shelf_dir"]).is_absolute() and Path(data["shelf_dir"]).resolve() == directory)
+    except (OSError, HTTPException, ValueError, RuntimeError):
+        return False
+    finally:
+        connection.close()
+
+
 def ensure_shelf_server(
     *,
     shelf_dir: Path | None = None,
@@ -1425,25 +1182,21 @@ def ensure_shelf_server(
     cfg = config or load_config()
     s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
     eff_port = int(port if port is not None else cfg.shelf.port or DEFAULT_SHELF_PORT)
-    base_url = f"http://127.0.0.1:{eff_port}"
-    try:
-        with urllib.request.urlopen(f"{base_url}/api/ping", timeout=0.5) as r:
-            data = json.loads(r.read().decode("utf-8"))
-            if data.get("ok") and data.get("mode") == "shelf":
-                return base_url
-    except Exception:  # noqa: BLE001
-        pass
-
+    s_dir = s_dir.resolve()
     bind_port = eff_port
+    if bind_port and _serves_shelf(bind_port, s_dir):
+        return f"http://127.0.0.1:{bind_port}"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        if sock.connect_ex(("127.0.0.1", bind_port)) == 0:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s2.bind(("127.0.0.1", 0))
-                bind_port = s2.getsockname()[1]
+        try:
+            sock.bind(("127.0.0.1", bind_port))
+        except OSError:
+            sock.bind(("127.0.0.1", 0))
+        bind_port = sock.getsockname()[1]
 
+    package_root = Path(__file__).resolve().parents[2]
     env = os.environ.copy()
     env["LITKIT_SHELF_DIR"] = str(s_dir)
-    subprocess.Popen(
+    child = subprocess.Popen(
         [
             sys.executable,
             "-m",
@@ -1461,17 +1214,21 @@ def ensure_shelf_server(
         stdin=subprocess.DEVNULL,
         start_new_session=True,
         env=env,
+        cwd=package_root,
     )
-    actual_url = f"http://127.0.0.1:{bind_port}"
     for _ in range(30):
+        if child.poll() is not None:
+            raise RuntimeError(f"litkit shelf exited before startup on port {bind_port}")
+        if _serves_shelf(bind_port, s_dir):
+            return f"http://127.0.0.1:{bind_port}"
         time.sleep(0.06)
-        try:
-            with urllib.request.urlopen(f"{actual_url}/api/ping", timeout=0.35) as r:
-                if r.status == 200:
-                    return actual_url
-        except Exception:  # noqa: BLE001
-            continue
-    return actual_url
+    child.terminate()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    raise RuntimeError(f"Could not verify litkit shelf on port {bind_port}")
 
 
 def _extract_referer_paper_id(referer: str) -> str:
@@ -1624,6 +1381,7 @@ def create_shelf_http_server(
                     {
                         "ok": True,
                         "mode": "shelf",
+                        "product": "litkit",
                         "shelf_dir": str(s_dir),
                         "shelf_url": "/",
                         "paper_id": pid,

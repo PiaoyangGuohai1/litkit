@@ -79,17 +79,20 @@ def _add(rows: list[Row], abs_: dict[str, str], work: openalex.Work, meta: Row) 
     return added
 
 
-def harvest(only: str = "") -> dict[str, int]:
+def harvest(only: str = "", *, refresh: bool = False) -> dict[str, int]:
     rows, abs_ = catalog.read(), _load_abstracts()
     stats = {}
     for q in _tsv(SEARCH / "queries.tsv"):
         if only and not q["qid"].startswith(only):
             continue
         try:
-            works, pool_total = openalex.search_with_total(q["query"], int(q["n"]), q["sort"], q.get("from_year", ""))
+            works, pool_total = openalex.search_with_total(
+                q["query"], int(q["n"]), q["sort"], q.get("from_year", ""), refresh=refresh
+            )
             status, pool_str = "ok", str(pool_total)
         except Exception as exc:  # noqa: BLE001
-            works, status, pool_str = [], f"error:{exc}"[:120], ""
+            # The original exception may include a URL with credentials.
+            works, status, pool_str = [], f"error:{type(exc).__name__}", ""
         new = sum(_add(rows, abs_, w, q) for w in works)
         stats[q["qid"]] = new if status == "ok" else -1
         _append_tsv(
