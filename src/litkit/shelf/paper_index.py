@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -152,6 +153,43 @@ def parse_semicolon_list(raw: str) -> list[str]:
             seen.add(s)
             out.append(s)
     return out
+
+
+def paper_locations(record: PaperRecord) -> list[tuple[Path, str, bool]]:
+    """Resolve the source and project folders, keeping a stem in multi-paper folders."""
+    locations = []
+    seen = set()
+    for raw in [record.source_pdf, *parse_semicolon_list(record.symlinks)]:
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if not path.parent.is_dir():
+            continue
+        folder = path.parent.resolve()
+        dedicated = path.name in {
+            "paper.pdf", "paper.html", "draft.md", "draft.review.html",
+            "fulltext.xml", "fulltext.nxml", "fulltext.md", "fulltext.review.html",
+        }
+        stem = path.name.removesuffix(".review.html") if path.name.endswith(".review.html") else path.stem
+        key = (folder, "" if dedicated else stem)
+        if key not in seen:
+            locations.append((folder, stem, dedicated))
+            seen.add(key)
+    return locations
+
+
+def local_guides(locations: list[tuple[Path, str, bool]]) -> Iterator[tuple[Path, str]]:
+    """Use paper-specific guides only. Project-wide links belong to the reader UI."""
+    for folder, stem, dedicated in locations:
+        if dedicated:
+            names = ["card.md", "GUIDE.md", "guide.md", "导读.md", "解读.md",
+                     "bundle/reading_guide.md", "bundle/README.md"]
+        else:
+            names = [stem + suffix for suffix in (".card.md", "_GUIDE.md", "_CN.md", ".notes.md")]
+        for name in names:
+            path = folder / name
+            if path.is_file() and path.resolve().is_relative_to(folder):
+                yield path, "guide_bundle" if name.startswith("bundle/") else "guide_card"
 
 
 def read_shelf_index(idx_p: Path, *, record_type: type[PaperRecord] = PaperRecord) -> list[PaperRecord]:

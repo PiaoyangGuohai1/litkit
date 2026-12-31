@@ -39,6 +39,74 @@ def test_same_command_handles_shelf_and_project_library(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_one_export_mcp_never_opens_a_shelf_or_another_file(tmp_path):
+    path = tmp_path / "shared notes.json"
+    note = {"id": "n1", "note": "a" * 286, "page": 2, "block_index": 7}
+    evidence = {
+        "format": "litkit.notes/v1", "paper_id": "paper-1", "title": "Title",
+        "doi": "10.1000/test", "export_id": "test_export", "exported_at": "2026-01-01T00:00:00Z",
+        "annotations": [note],
+    }
+    path.write_text(json.dumps({**evidence, "source_path": "/private/example",
+                                "annotations": [{**note, "ai_thread": ["not shared"]}]}))
+
+    def call(i, name, args):
+        return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": name, "arguments": args}}
+
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        call(2, "litkit_read_notes", {}),
+        call(3, "litkit_read_notes", {"target": "another.html"}),
+        call(4, "litkit_read_notes", {"shelf_dir": "."}),
+        call(5, "litkit_shelf_search", {}),
+        call(6, "litkit_ingest", {"target": "another.pdf"}),
+        call(7, "litkit_search", {}),
+        call(8, "litkit_read_notes", {}),
+    ]
+    output = invoke(tmp_path, "mcp", "--notes-file", str(path), messages=messages)
+    replies = [json.loads(line) for line in output.splitlines()]
+    tool, = replies[0]["result"]["tools"]
+    assert tool["name"] == "litkit_read_notes"
+    assert tool["inputSchema"] == {"type": "object", "properties": {}, "additionalProperties": False}
+    assert [r["id"] for r in replies] == list(range(1, 9))
+    for r in (replies[1], replies[-1]):
+        assert json.loads(r["result"]["content"][0]["text"]) == evidence
+        assert r["result"]["structuredContent"] == evidence
+    assert all(reply["error"]["code"] == -32602 for reply in replies[2:-1])
+    assert list(tmp_path.iterdir()) == [path]
+    assert "not shared" not in output and str(tmp_path) not in output
+    for flags in (["--profile", "full", "--notes-file", str(path)],
+                  ["--notes-file", str(tmp_path / "missing.json")]):
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            invoke(tmp_path, "mcp", *flags, messages=messages)
+        assert error.value.returncode == 2 and not error.value.stdout
+
+
+def test_one_export_rejects_sidecars_or_inconsistent_input(tmp_path):
+    from litkit.shelf.paper_notes import read_evidence
+
+    path = tmp_path / "notes.json"
+    valid = {"format": "litkit.notes/v1", "export_id": "e", "paper_id": "p", "title": "T",
+             "exported_at": "2026-01-01T00:00:00Z", "doi": None, "annotations": []}
+    row = {"id": 1, "note": "test"}
+    for invalid in [{"paper_id": "p", "annotations": []}, {**valid, "annotations": [row, row]},
+                    {**valid, "title": "/private/work/demo.md"}, {**valid, "exported_at": "invalid"},
+                    {**valid, "export_id": ""}, {**valid, "doi": "unknown"}]:
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            read_evidence(path)
+    path.write_text(json.dumps(valid))
+    assert read_evidence(path) == valid
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(ValueError):
+        read_evidence(link)
+    path.write_text('{"format":"other",' + json.dumps(valid)[1:])
+    with pytest.raises(ValueError):
+        read_evidence(path)
+
+
 def test_legacy_library_and_package_imports_share_state(tmp_path, monkeypatch):
     from litkit import access
     from litkit.fetch import access as nested_access

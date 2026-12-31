@@ -580,7 +580,7 @@ def describe() -> dict[str, Any]:
         "build_id": f"litkit-{__version__}",
         "capabilities": [
             "search", "openalex-search", "lib.harvest.refresh", "fetch", "pipeline",
-            "ingest", "shelf", "translate", "litkit.notes/v1", "mcp", "mcp.search", "mcp.legacy",
+            "ingest", "shelf", "translate", "litkit.notes/v1", "mcp", "mcp.search", "mcp.legacy", "mcp.notes-file",
         ],
         "missing": {"pdf": missing} if missing else {},
     }

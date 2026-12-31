@@ -25,7 +25,7 @@ from litkit.fetch import (
     supplements,
 )
 from litkit.lib import cli as lib_cli
-from litkit.mcp_server import PROFILES, serve_mcp_stdio
+from litkit.mcp_server import server_arguments, serve_mcp_stdio
 from litkit.parse import (
     MissingPdfDependencyError,
     build_and_ingest_paper_html,
@@ -659,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Lean 7-Tool MCP Server
     server = sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server")
-    server.add_argument("--profile", choices=tuple(PROFILES), default="full")
+    server_arguments(server)
     return p
 
 
@@ -853,7 +853,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  queue_file: {res['queue_file']}", file=sys.stderr)
             return 0 if res.get("ok") else 1
         if args.cmd == "mcp":
-            return serve_mcp_stdio(profile=args.profile)
+            return serve_mcp_stdio(profile=args.profile, notes_file=args.notes_file)
     except MissingPdfDependencyError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from ..config import LitkitConfig, load_config
 from ..llm import chat_completion, llm_status
-from .blocks import Block, needs_translation, parse_blocks
+from .blocks import Block, block_hash, _format_batch, _make_batches, _parse_batch_response, needs_translation, parse_blocks
 from .cache import TranslationCache
 
 SYSTEM_PROMPT = """You are a senior scientific and technical translator translating Markdown from English into concise, accurate Simplified Chinese.
@@ -29,15 +29,10 @@ Rules:
 2. When no previous reference is provided, translate <updated_source> into the target language accurately while preserving all Markdown syntax and inline code (`...`).
 3. Return ONLY the resulting Markdown block wrapped in <result>...</result>, with no extra explanation."""
 
-_TAG_RE = re.compile(r'<b\s+id="(\d+)"\s*>(.*?)</b>', re.S)
 _RESULT_RE = re.compile(r"<result>(.*?)</result>", re.S)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 _ZH_SUFFIXES = (".zh.md", ".cn.md", ".zh-cn.md")
 _EN_SUFFIXES = (".en.md",)
-
-
-def block_hash(block: Block) -> str:
-    return hashlib.sha256(f"{block.kind}\0{block.text.strip()}".encode("utf-8")).hexdigest()
 
 
 def sha256_text(text: str) -> str:
@@ -94,34 +89,6 @@ class SyncResult:
     deleted_blocks: int = 0
     models_used: list[str] = field(default_factory=list)
     offline_fallback: bool = False
-
-
-def _make_batches(blocks: list[Block], max_chars: int = 2400, max_items: int = 10) -> list[list[Block]]:
-    batches: list[list[Block]] = []
-    cur: list[Block] = []
-    cur_chars = 0
-    for blk in blocks:
-        blen = len(blk.text)
-        if cur and (cur_chars + blen > max_chars or len(cur) >= max_items):
-            batches.append(cur)
-            cur = []
-            cur_chars = 0
-        cur.append(blk)
-        cur_chars += blen
-    if cur:
-        batches.append(cur)
-    return batches
-
-
-def _format_batch(batch: list[Block]) -> str:
-    return "\n\n".join(f'<b id="{blk.index}">\n{blk.text}\n</b>' for blk in batch)
-
-
-def _parse_batch_response(raw: str) -> dict[int, str]:
-    out: dict[int, str] = {}
-    for match in _TAG_RE.finditer(raw):
-        out[int(match.group(1))] = match.group(2).strip()
-    return out
 
 
 def _llm_ready(

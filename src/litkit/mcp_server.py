@@ -28,6 +28,7 @@ from litkit.pipeline import ingest_target
 from litkit.search import discover, openalex, pubmed
 from litkit.search.queries import SEARCH_TOOL, query_page
 from litkit.shelf.evidence import export_evidence
+from litkit.shelf.paper_notes import read_evidence
 from litkit.shelf.store import export_notes_for_target, list_shelf_papers
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -160,6 +161,11 @@ TOOLS: list[dict[str, Any]] = [
 
 
 PROFILES = {"full": TOOLS, "legacy": mcp_legacy.TOOLS, "search": [SEARCH_TOOL]}
+EXPORTED_NOTES = {
+    "name": "litkit_read_notes",
+    "description": "Read the selected paper's exported annotations, DOI and source locations. No arguments.",
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+}
 
 
 class _UnknownToolError(KeyError):
@@ -314,6 +320,7 @@ def _tool_failed(name: str, args: dict[str, Any], result: dict[str, Any]) -> boo
 
 def handle_rpc_request(
     msg: dict[str, Any], *, profile: str = "full", before_lookup: Callable[[], None] | None = None,
+    notes: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
     if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
@@ -347,12 +354,17 @@ def handle_rpc_request(
     if method == "ping":
         return ok({})
     if method == "tools/list":
-        return ok({"tools": PROFILES[profile]})
+        return ok({"tools": [EXPORTED_NOTES] if notes is not None else PROFILES[profile]})
     if method == "tools/call":
         tname = str(params.get("name") or "")
         targs = params.get("arguments", {})
         if not isinstance(targs, dict):
             return err(-32602, "Expected an object for arguments")
+        if notes is not None:
+            if tname != EXPORTED_NOTES["name"] or targs:
+                return err(-32602, "Only the selected notes export is available")
+            return ok({"content": [{"type": "text", "text": json.dumps(notes, ensure_ascii=False)}],
+                       "structuredContent": notes, "isError": False})
         if profile == "search" and tname != SEARCH_TOOL["name"]:
             return err(-32602, "Tool unavailable in search profile")
         if profile == "legacy" and tname not in mcp_legacy.NAMES:
@@ -435,8 +447,14 @@ def serve_mcp_stdio(
     out_stream: BinaryIO | None = None,
     *,
     profile: str = "full",
+    notes_file: Path | None = None,
     before_lookup: Callable[[], None] | None = None,
 ) -> int:
+    try:
+        notes = read_evidence(notes_file.expanduser()) if notes_file is not None else None
+    except (ValueError, RecursionError):
+        print("Expected a valid litkit.notes/v1 export (regular file, up to 8 MiB)", file=sys.stderr)
+        return 2
     instream = in_stream or sys.stdin.buffer
     outstream = out_stream or sys.stdout.buffer
     while True:
@@ -451,19 +469,27 @@ def serve_mcp_stdio(
             continue
         if msg is None:
             break
-        resp = handle_rpc_request(msg, profile=profile, before_lookup=before_lookup)
+        resp = handle_rpc_request(msg, profile=profile, before_lookup=before_lookup, notes=notes)
         if resp is not None:
             _write_message(outstream, resp, framing)
     return 0
 
 
+def server_arguments(parser: argparse.ArgumentParser) -> None:
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--profile", choices=tuple(PROFILES), default="full")
+    scope.add_argument("--notes-file", type=Path, help="Expose only one litkit.notes/v1 export, loaded at startup")
+
+
 def main(argv: list[str] | None = None, *, before_lookup: Callable[[], None] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="litkit-mcp")
-    parser.add_argument("--profile", choices=tuple(PROFILES), default="full")
-    return serve_mcp_stdio(profile=parser.parse_args(argv).profile, before_lookup=before_lookup)
+    server_arguments(parser)
+    args = parser.parse_args(argv)
+    return serve_mcp_stdio(profile=args.profile, notes_file=args.notes_file, before_lookup=before_lookup)
 
 
 if __name__ == "__main__":
     # Legacy clients execute the file directly. Module and console commands share the full profile.
-    defaults = ["--profile", "legacy"] if __spec__ is None else []
+    scoped = any(arg.split("=", 1)[0] in {"--profile", "--notes-file"} for arg in sys.argv[1:])
+    defaults = ["--profile", "legacy"] if __spec__ is None and not scoped else []
     raise SystemExit(main([*defaults, *sys.argv[1:]]))

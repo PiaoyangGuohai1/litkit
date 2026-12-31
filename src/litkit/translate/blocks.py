@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
+_TAG_RE = re.compile(r'<b\s+id="(\d+)"\s*>(.*?)</b>', re.S)
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
@@ -229,3 +231,35 @@ def parse_blocks(markdown: str) -> list[Block]:
             blocks.append(Block(len(blocks), "paragraph", raw, translatable=needs_translation(raw)))
 
     return blocks
+
+
+def block_hash(block: Block) -> str:
+    return hashlib.sha256(f"{block.kind}\0{block.text.strip()}".encode("utf-8")).hexdigest()
+
+
+def _make_batches(blocks: list[Block], max_chars: int = 2400, max_items: int = 10) -> list[list[Block]]:
+    batches: list[list[Block]] = []
+    cur: list[Block] = []
+    cur_chars = 0
+    for blk in blocks:
+        blen = len(blk.text)
+        if cur and (cur_chars + blen > max_chars or len(cur) >= max_items):
+            batches.append(cur)
+            cur = []
+            cur_chars = 0
+        cur.append(blk)
+        cur_chars += blen
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _format_batch(batch: list[Block]) -> str:
+    return "\n\n".join(f'<b id="{blk.index}">\n{blk.text}\n</b>' for blk in batch)
+
+
+def _parse_batch_response(raw: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for match in _TAG_RE.finditer(raw):
+        out[int(match.group(1))] = match.group(2).strip()
+    return out

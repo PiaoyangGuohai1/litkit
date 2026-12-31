@@ -25,6 +25,179 @@ def test_explicit_shared_shelf_directory(tmp_path):
     assert load_config(shelf_dir=shared, env=env, home=tmp_path).shelf.dir == shared
 
 
+def test_reader_headings_keep_anchors_when_annotated():
+    from litkit.shelf.markdown_blocks import parse_markdown_blocks
+
+    source = "# A {==result==}{>>private note<<}\r\n\r\nBody.\r\n\r\n# A result\r\n"
+    blocks = parse_markdown_blocks(source)
+    assert [b.anchor for b in blocks if b.kind == "heading"] == ["a-result", "a-result-1"]
+    assert all(source[b.start:b.end] == b.raw for b in blocks)
+
+
+@pytest.mark.parametrize("guide", ["card.md", "bundle/reading_guide.md"])
+def test_guide_and_notes_survive_reindex(tmp_path, guide):
+    directory = store.ensure_shelf_layout(tmp_path / "shelf")
+    paper = tmp_path / "papers/demo"
+    (paper / "bundle").mkdir(parents=True)
+    (paper / "paper.pdf").touch()
+    (paper / guide).write_text("中文导读里的独特短语", encoding="utf-8")
+    store.save_shelf_records([store.PaperRecord("demo", source_pdf=str(paper / "paper.pdf"))], directory)
+    store.sync_paper_annotations("demo", [{"id": 1, "note": "independent note"}], shelf_dir=directory)
+    for query in ("独特短语", "independent note"):
+        assert query in store.search_shelf_fts(query, directory)["demo"]
+    (paper / guide).unlink()
+    store.rebuild_fts_index(shelf_dir=directory)
+    assert store.search_shelf_fts("独特短语", directory) == {}
+
+
+def test_first_query_recovers_incomplete_index(tmp_path):
+    directory = store.ensure_shelf_layout(tmp_path)
+    store.save_shelf_records([store.PaperRecord("demo", title="Example title")], directory)
+    store.get_fts_db_path(directory).touch()
+    assert store.search_shelf_fts("Example", directory) == {"demo": ""}
+
+
+def test_local_fulltext_ingest_keeps_the_paper_guide(tmp_path):
+    from litkit.pipeline import ingest_target
+
+    shelf = tmp_path / "shelf"
+    source = tmp_path / "fulltext.xml"
+    source.write_text("<article><body><p>" + "Example content. " * 30 + "</p></body></article>")
+    (tmp_path / "card.md").write_text("A searchable local guide.")
+    result = ingest_target(source, shelf_dir=shelf, no_translate=True)
+    assert list(store.search_shelf_fts("searchable", shelf)) == [result["paper_id"]]
+
+
+def test_search_excludes_another_papers_notes(tmp_path):
+    directory = store.ensure_shelf_layout(tmp_path)
+    record = store.PaperRecord("demo", title="Correct title", doi="10.1000/demo")
+    store.save_shelf_records([record], directory)
+    notes = {"paper_id": "demo", "doi": "10.1000/other", "annotations": [{"note": "alien"}]}
+    (directory / "notes/demo.json").write_text(json.dumps(notes), encoding="utf-8")
+    store.rebuild_fts_index(shelf_dir=directory)
+    assert store.search_shelf_fts("alien", directory) == {}
+    assert store.search_shelf_fts("Correct", directory) == {"demo": ""}
+
+
+def test_register_updates_metadata_without_erasing_annotations(tmp_path, monkeypatch):
+    directory = store.ensure_shelf_layout(tmp_path)
+    rec = store.PaperRecord("demo", title="Original", doi="10.1000/demo")
+    store.save_shelf_records([rec], directory)
+    notes = [{"id": 1, "note": "Keep this note."}]
+    store.sync_paper_annotations("demo", notes, shelf_dir=directory)
+    rebuild = store.rebuild_fts_index
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(store, "rebuild_fts_index", counted)
+    updated = store.register_ingested_paper(paper_id="demo", title="Revised", shelf_dir=directory)
+    assert updated.notes_count == "1"
+    assert export_evidence("demo", shelf_dir=directory)["annotations"] == notes
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match="DOI"):
+        store.register_ingested_paper(paper_id="demo", title="Other", doi="10.1000/other", shelf_dir=directory)
+    assert store.load_shelf_records(directory)[0].title == "Revised"
+
+
+def test_ingest_failure_restores_page_index_and_project_link(tmp_path, monkeypatch):
+    from litkit.parse.pdf_to_html import build_and_ingest_paper_html
+
+    directory = tmp_path / "shelf"
+    source = tmp_path / "demo.md"
+    source.write_text("# Initial title\n\nFirst edition.", encoding="utf-8")
+    result = build_and_ingest_paper_html(source, shelf_dir=directory, en_only=True)
+    pid = result["paper_id"]
+    store.sync_paper_annotations(pid, [{"id": 1, "note": "First edition"}], shelf_dir=directory)
+    original = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    source.write_text("# Initial title\n\nRevised edition.", encoding="utf-8")
+    link = tmp_path / "second.html"
+
+    def interrupted(*args, **kwargs):
+        raise OSError("failed to index")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "rebuild_fts_index", interrupted)
+        with pytest.raises(OSError, match="failed to index"):
+            build_and_ingest_paper_html(source, shelf_dir=directory, local_link_path=link, en_only=True)
+    assert not link.is_symlink()
+    assert all(p.read_bytes() == old for p, old in original.items())
+    build_and_ingest_paper_html(source, shelf_dir=directory, local_link_path=link, en_only=True)
+    assert link.is_symlink() and "Revised edition" in link.read_text(encoding="utf-8")
+    assert export_evidence(pid, shelf_dir=directory)["annotations"][0]["note"] == "First edition"
+
+
+def test_concurrent_editor_keeps_the_latest_notes_during_reingest(tmp_path, monkeypatch):
+    from litkit.parse import pdf_to_html
+
+    source = tmp_path / "demo.md"
+    source.write_text("# My paper\n\nText.", encoding="utf-8")
+    directory = tmp_path / "shared"
+    first = pdf_to_html.build_and_ingest_paper_html(source, shelf_dir=directory, en_only=True)
+    pid = first["paper_id"]
+    new_notes = [{"id": 1, "note": "Added during rendering"}]
+    render = pdf_to_html.build_paper_html
+
+    def edit_while_rendering(*args, **kwargs):
+        result = render(*args, **kwargs)
+        store.sync_paper_annotations(pid, new_notes, shelf_dir=directory)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pdf_to_html, "build_paper_html", edit_while_rendering)
+        with pytest.raises(ValueError, match="changed during ingestion"):
+            pdf_to_html.build_and_ingest_paper_html(source, shelf_dir=directory, en_only=True)
+    assert export_evidence(pid, shelf_dir=directory)["annotations"] == new_notes
+    pdf_to_html.build_and_ingest_paper_html(source, shelf_dir=directory, en_only=True)
+    assert export_evidence(pid, shelf_dir=directory)["annotations"] == new_notes
+
+
+def test_ingest_preserves_unrelated_project_files(tmp_path):
+    from litkit.parse.pdf_to_html import build_and_ingest_paper_html
+
+    source = tmp_path / "demo.md"
+    source.write_text("# Demo\n\nText.", encoding="utf-8")
+    link = tmp_path / "demo.review.html"
+    link.write_text("User document", encoding="utf-8")
+    with pytest.raises(ValueError):
+        build_and_ingest_paper_html(source, shelf_dir=tmp_path / "shelf", en_only=True)
+    assert link.read_text(encoding="utf-8") == "User document"
+    assert not store.load_shelf_records(tmp_path / "shelf")
+
+
+def test_repair_rolls_back_sidecars_and_rebuilds_once(tmp_path, monkeypatch):
+    directory = store.ensure_shelf_layout(tmp_path)
+    records = [store.PaperRecord(key) for key in ("first", "second")]
+    store.save_shelf_records(records, directory)
+    for record in records:
+        body = page({"paper_id": record.paper_id}, [{"id": 1, "note": "Recover me"}])
+        (directory / "html" / f"{record.paper_id}.html").write_text(body, encoding="utf-8")
+    original = (directory / "INDEX.tsv").read_bytes()
+    rebuild = store.rebuild_fts_index
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(1)
+        raise OSError("failed to index")
+
+    monkeypatch.setattr(store, "rebuild_fts_index", interrupted)
+    with pytest.raises(OSError, match="failed to index"):
+        store.check_and_repair_shelf(directory)
+    assert not list((directory / "notes").iterdir())
+    assert (directory / "INDEX.tsv").read_bytes() == original
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(store, "rebuild_fts_index", counted)
+    assert store.check_and_repair_shelf(directory)["ok"]
+    assert len(calls) == 2
+    assert {p.stem for p in (directory / "notes").glob("*.json")} == {"first", "second"}
+
+
 def test_conflicting_tags_are_never_rewritten():
     first = page({"paper_id": "first"}, [])
     second = page({"paper_id": "second"}, [], "litkit")

@@ -78,6 +78,10 @@ To share one paper shelf with Docrev, set `PAPER_LIBRARY_DIR` to the same direct
 for both readers. Explicit `--shelf-dir` and `LITKIT_SHELF_DIR` take precedence.
 Both readers use `INDEX.tsv` and the same HTML and JSON annotation files.
 Export one paper for a task with `litkit notes ID --format evidence-v1 --out notes.json`.
+Run `litkit mcp --notes-file notes.json` to share that export with another agent.
+The server reads one regular JSON file (up to 8 MiB) at startup and exposes only
+`litkit_read_notes` with no arguments. The export ID and source locations survive the transfer.
+Restart the server to switch files.
 
 For scheduled updates, use `litkit lib harvest --refresh`. Set `sort` to `recent`
 in `search/queries.tsv` for newest first. A failed query returns `-1` in the per-query

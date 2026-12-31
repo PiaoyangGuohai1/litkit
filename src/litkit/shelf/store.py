@@ -18,7 +18,6 @@ import mimetypes
 import os
 import re
 import socket
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -36,10 +35,13 @@ from ..config import DEFAULT_CATEGORIES, DEFAULT_SHELF_PORT, LitkitConfig, load_
 from ..llm import chat_completion, llm_status
 from .ai_bridge import ai_status, stream_ai_interpretation
 from .markdown_blocks import parse_markdown_blocks
+from . import paper_search
+from .paper_store import ensure_layout, registration, repair
+from .paper_search import load_notes as _load_notes_list_for_paper
 from .paper_index import (
-    INDEX_COLUMNS, PaperRecord, _clean_tsv_cell, doi_dedup_key, format_projects_field, identify_paper,
+    INDEX_COLUMNS, PaperRecord, _clean_tsv_cell, doi_dedup_key, identify_paper,
     normalize_doi, now_iso_minute, parse_projects_field, parse_semicolon_list, read_shelf_index,
-    sanitize_paper_id, today_str, write_shelf_index,
+    write_shelf_index, local_guides, paper_locations,
 )
 from .paper_notes import annotation_update, merge_annotations, replace_text, save_annotations
 from .review_html import (
@@ -54,7 +56,6 @@ from .review_html import (
     upgrade_review_html_shell,
 )
 
-_CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff])")
 _CATALOG_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
 
 
@@ -231,37 +232,10 @@ def discover_paper_attachments(
             }
         )
 
-    dedicated_names = {"paper.pdf", "paper.html", "draft.md", "fulltext.xml"}
-    anchors: list[tuple[Path, str, bool]] = []
-    seen_anchors: set[tuple[str, str]] = set()
-    raw_paths: list[Path] = []
-    if rec.source_pdf:
-        raw_paths.append(Path(rec.source_pdf).expanduser())
-    for s in parse_semicolon_list(rec.symlinks):
-        raw_paths.append(Path(s).expanduser())
-
-    for p in raw_paths:
-        folder = p.parent
-        if not folder.is_dir():
-            continue
-        is_ded = p.name in dedicated_names
-        stem = p.name[:-12] if p.name.endswith(".review.html") else p.stem
-        sig = (str(folder.resolve()), "" if is_ded else stem)
-        if sig not in seen_anchors:
-            seen_anchors.add(sig)
-            anchors.append((folder.resolve(), stem, is_ded))
-
-    # 1. Sibling guides
-    for folder, stem, is_ded in anchors:
-        if is_ded:
-            for gname, glabel in (("card.md", "Reading Card"), ("GUIDE.md", "Reading Guide"), ("guide.md", "Reading Guide")):
-                if (folder / gname).is_file():
-                    add_local(folder / gname, att_id="guide_card", kind="guide", label=glabel, sublabel=gname, is_guide_view=True)
-        else:
-            for suffix in (".card.md", "_GUIDE.md", ".notes.md"):
-                cand = folder / f"{stem}{suffix}"
-                if cand.is_file():
-                    add_local(cand, att_id="guide_card", kind="guide", label="Reading Guide", sublabel=cand.name, is_guide_view=True)
+    anchors = paper_locations(rec)
+    for guide, guide_id in local_guides(anchors):
+        label = "Reading Card" if guide.name == "card.md" else "Reading Guide"
+        add_local(guide, att_id=guide_id, kind="guide", label=label, sublabel=guide.name, is_guide_view=True)
 
     # 1b. Optional user-configured related notes directories
     doi_norm = doi_dedup_key(rec.doi)
@@ -365,21 +339,7 @@ litkit notes <paper_id>
 
 def ensure_shelf_layout(shelf_dir: Path | None = None, *, config: LitkitConfig | None = None) -> Path:
     s_dir = get_shelf_dir(shelf_dir, config=config)
-    s_dir.mkdir(parents=True, exist_ok=True)
-    (s_dir / "html").mkdir(exist_ok=True)
-    (s_dir / "notes").mkdir(exist_ok=True)
-    (s_dir / "data").mkdir(exist_ok=True)
-
-    readme_p = s_dir / "README.md"
-    if not readme_p.is_file():
-        readme_p.write_text(_SHELF_README, encoding="utf-8")
-
-    idx_p = s_dir / "INDEX.tsv"
-    if not idx_p.is_file():
-        with idx_p.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=INDEX_COLUMNS, delimiter="\t", lineterminator="\n")
-            writer.writeheader()
-    return s_dir
+    return ensure_layout(s_dir, _SHELF_README)
 
 
 def load_shelf_records(shelf_dir: Path | None = None, *, config: LitkitConfig | None = None) -> list[PaperRecord]:
@@ -442,62 +402,8 @@ def render_shelf_index_markdown(
 # --- CJK-Friendly SQLite FTS5 Search Engine ---
 
 
-def _cjk_segment_for_fts(text: str) -> str:
-    return _CJK_CHAR_RE.sub(r" \1 ", text) if text else ""
-
-
-def _build_fts_match_expr(query: str) -> str:
-    tokens: list[str] = []
-    for chunk in query.strip().split():
-        for part in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9_.-]+", chunk):
-            if _CJK_CHAR_RE.search(part):
-                tokens.append(f'"{" ".join(list(part))}"')
-            else:
-                clean = part.strip("._-")
-                if clean:
-                    tokens.append(f'"{clean}"*')
-    return " AND ".join(tokens)
-
-
 def get_fts_db_path(shelf_dir: Path | None = None, *, config: LitkitConfig | None = None) -> Path:
     return ensure_shelf_layout(shelf_dir, config=config) / "data" / "shelf_fts.db"
-
-
-def _load_notes_list_for_paper(paper_id: str, shelf_dir: Path) -> list[dict[str, Any]]:
-    sidecar = shelf_dir / "notes" / f"{paper_id}.json"
-    if sidecar.is_file():
-        try:
-            data = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("annotations"), list):
-                return data["annotations"]
-            if isinstance(data, list):
-                return data
-        except Exception:  # noqa: BLE001
-            pass
-    html_p = shelf_dir / "html" / f"{paper_id}.html"
-    if html_p.is_file():
-        try:
-            _, anns = extract_review_html_state(html_p.read_text(encoding="utf-8"))
-            return anns
-        except Exception:  # noqa: BLE001
-            pass
-    return []
-
-
-def _flatten_annotations_for_fts(anns: list[dict[str, Any]]) -> str:
-    chunks: list[str] = []
-    for a in anns:
-        for k in ("quote", "note"):
-            v = str(a.get(k) or "").strip()
-            if v:
-                chunks.append(v)
-        for turn in a.get("ai_thread") or []:
-            if isinstance(turn, dict):
-                for tk in ("q", "a"):
-                    tv = str(turn.get(tk) or "").strip()
-                    if tv:
-                        chunks.append(tv)
-    return "\n".join(chunks)
 
 
 def rebuild_fts_index(
@@ -506,49 +412,7 @@ def rebuild_fts_index(
     *,
     config: LitkitConfig | None = None,
 ) -> None:
-    cfg = config or load_config()
-    s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
-    recs = records if records is not None else load_shelf_records(s_dir, config=cfg)
-    db_p = get_fts_db_path(s_dir, config=cfg)
-    conn = sqlite3.connect(str(db_p))
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DROP TABLE IF EXISTS papers_fts")
-        conn.execute(
-            """
-            CREATE VIRTUAL TABLE papers_fts USING fts5(
-                paper_id UNINDEXED,
-                title_seg,
-                meta_seg,
-                summary_seg,
-                notes_seg,
-                notes_raw UNINDEXED,
-                tokenize = 'unicode61'
-            )
-            """
-        )
-        rows = []
-        for r in recs:
-            anns = _load_notes_list_for_paper(r.paper_id, s_dir)
-            notes_raw = _flatten_annotations_for_fts(anns)
-            projs_names = " ".join(p["name"] for p in parse_projects_field(r.projects))
-            rows.append(
-                (
-                    r.paper_id,
-                    _cjk_segment_for_fts(f"{r.title} {r.title_zh} {r.paper_id}"),
-                    _cjk_segment_for_fts(f"{r.authors} {r.year} {r.venue} {r.doi} {r.category} {r.tags} {projs_names}"),
-                    _cjk_segment_for_fts(f"{r.one_liner} {r.remark}"),
-                    _cjk_segment_for_fts(notes_raw),
-                    notes_raw,
-                )
-            )
-        conn.executemany(
-            "INSERT INTO papers_fts (paper_id, title_seg, meta_seg, summary_seg, notes_seg, notes_raw) VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    paper_search.rebuild(get_fts_db_path(shelf_dir, config=config), records, PaperRecord)
 
 
 def search_shelf_fts(
@@ -561,46 +425,7 @@ def search_shelf_fts(
     cfg = config or load_config()
     s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
     db_p = get_fts_db_path(s_dir, config=cfg)
-    if not db_p.is_file():
-        rebuild_fts_index(shelf_dir=s_dir, config=cfg)
-    expr = _build_fts_match_expr(query)
-    if not expr:
-        return {}
-
-    needle_parts = [p.lower() for p in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9_.-]+", query)]
-    hits: dict[str, str] = {}
-    conn = sqlite3.connect(str(db_p))
-    try:
-        cur = conn.execute(
-            """
-            SELECT paper_id, notes_raw, bm25(papers_fts, 0.0, 5.0, 3.0, 4.0, 2.5) AS score
-            FROM papers_fts
-            WHERE papers_fts MATCH ?
-            ORDER BY score
-            """,
-            (expr,),
-        )
-        for pid, notes_raw, _score in cur.fetchall():
-            snippet = ""
-            if notes_raw:
-                low_notes = notes_raw.lower()
-                for np in needle_parts:
-                    pos = low_notes.find(np)
-                    if pos != -1:
-                        start = max(0, pos - 36)
-                        end = min(len(notes_raw), pos + len(np) + 64)
-                        snippet = (
-                            ("..." if start > 0 else "")
-                            + notes_raw[start:end].replace("\n", " ").strip()
-                            + ("..." if end < len(notes_raw) else "")
-                        )
-                        break
-            hits[str(pid)] = snippet
-    except sqlite3.OperationalError:
-        rebuild_fts_index(shelf_dir=s_dir, config=cfg)
-    finally:
-        conn.close()
-    return hits
+    return paper_search.search(db_p, query, lambda: rebuild_fts_index(shelf_dir=s_dir, config=cfg))
 
 
 def list_shelf_papers(
@@ -844,18 +669,6 @@ def resolve_shelf_identity(
     )
 
 
-def create_project_symlink(shelf_html_path: Path, link_path: Path) -> Path:
-    shelf_html_path = shelf_html_path.expanduser().resolve()
-    link_path = link_path.expanduser()
-    if link_path.parent.exists():
-        if link_path.is_symlink() or link_path.exists():
-            if link_path.resolve() == shelf_html_path and link_path.is_symlink():
-                return link_path
-            link_path.unlink()
-        link_path.symlink_to(shelf_html_path)
-    return link_path
-
-
 def register_ingested_paper(
     *,
     paper_id: str,
@@ -881,11 +694,13 @@ def register_ingested_paper(
     use_ai_meta: bool = False,
     shelf_dir: Path | None = None,
     config: LitkitConfig | None = None,
+    _staged_page: Path | None = None,
 ) -> PaperRecord:
     cfg = config or load_config()
     s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
-    records = load_shelf_records(s_dir, config=cfg)
-    existing = next((r for r in records if r.paper_id == paper_id), None)
+    if use_ai_meta and not one_liner:
+        existing = next((r for r in load_shelf_records(s_dir) if r.paper_id == paper_id), None)
+        use_ai_meta = not (existing and existing.one_liner)
 
     heur = infer_heuristic_metadata(
         title=title,
@@ -896,144 +711,40 @@ def register_ingested_paper(
         categories=cfg.shelf.categories,
     )
 
-    need_ai = use_ai_meta and not one_liner and not (existing and existing.one_liner)
-    ai_meta = (
-        generate_ai_card_metadata(
-            title=title,
-            abstract_en=abstract_en,
-            abstract_zh=abstract_zh,
-            venue=venue,
-            year=year,
-            config=cfg,
+    if use_ai_meta and not one_liner:
+        generated = generate_ai_card_metadata(
+            title=title, abstract_en=abstract_en, abstract_zh=abstract_zh,
+            venue=venue, year=year, config=cfg,
         )
-        if need_ai
-        else None
-    )
+        heur.update({key: value for key, value in (generated or {}).items() if value})
 
-    def pick(explicit_val: str, existing_val: str, ai_key: str, heur_key: str) -> str:
-        if explicit_val:
-            return explicit_val
-        if existing_val:
-            return existing_val
-        if ai_meta and ai_meta.get(ai_key):
-            return ai_meta[ai_key]
-        return heur.get(heur_key, "")
-
-    default_cat = "General" if "General" in cfg.shelf.categories else cfg.shelf.categories[-1]
-    final_title_zh = pick(title_zh, existing.title_zh if existing else "", "title_zh", "title_zh")
-    final_cat = pick(
-        category,
-        existing.category if existing and existing.category != default_cat else "",
-        "category",
-        "category",
-    ) or default_cat
-    final_tags = pick(tags, existing.tags if existing else "", "tags", "tags")
-    final_one_liner = pick(one_liner, existing.one_liner if existing else "", "one_liner", "one_liner")
-    final_remark = remark or (existing.remark if existing else "")
-
-    proj_items = parse_projects_field(existing.projects if existing else "")
-    cur_proj = discover_project_for_source(source_pdf, s_dir)
-    if cur_proj:
-        proj_items = [cur_proj] + [p for p in proj_items if p["path"] != cur_proj["path"]]
-
-    shelf_html_p = s_dir / "html" / f"{paper_id}.html"
-    symlinks_list = parse_semicolon_list(existing.symlinks if existing else "")
-    if symlink_path is not None and symlink_path.expanduser() != shelf_html_p:
-        created_link = create_project_symlink(shelf_html_p, symlink_path)
-        l_str = str(created_link)
-        symlinks_list = [l_str] + [s for s in symlinks_list if s != l_str]
-    symlinks_list = [s for s in symlinks_list if Path(s).is_symlink()]
-
-    anns = annotations or []
-    notes_cnt = len(anns)
-    prev_status = existing.status if existing else "unread"
-    final_status = "annotated" if (prev_status == "unread" and notes_cnt > 0) else prev_status
-
-    ts = now_iso_minute()
     rec = PaperRecord(
-        paper_id=paper_id,
-        title=title or (existing.title if existing else paper_id),
-        title_zh=final_title_zh,
-        authors=authors or (existing.authors if existing else ""),
-        year=str(year or (existing.year if existing else "")),
-        venue=venue or (existing.venue if existing else ""),
-        doi=normalize_doi(doi) or (existing.doi if existing else ""),
-        category=final_cat,
-        tags=final_tags,
-        one_liner=final_one_liner,
-        remark=final_remark,
-        status=final_status,
-        has_bilingual="1" if has_bilingual else (existing.has_bilingual if existing else "0"),
-        figures_count=str(figures_count if figures_count else (existing.figures_count if existing else 0)),
-        notes_count=str(notes_cnt),
-        projects=format_projects_field(proj_items),
-        symlinks=";".join(symlinks_list),
-        source_pdf=str(Path(source_pdf).expanduser().resolve())
-        if source_pdf
-        else (existing.source_pdf if existing else ""),
-        added_at=existing.added_at if existing and existing.added_at else today_str(),
-        updated_at=ts,
+        paper_id=paper_id, title=title, title_zh=title_zh, authors=authors, year=str(year or ""),
+        venue=venue, doi=normalize_doi(doi), category=category, tags=tags, one_liner=one_liner,
+        remark=remark, has_bilingual="1" if has_bilingual else "0", figures_count=str(figures_count or 0),
+        source_pdf=str(Path(source_pdf).expanduser().resolve()) if source_pdf else "",
     )
-
-    if existing is not None:
-        records = [rec if r.paper_id == paper_id else r for r in records]
-    else:
-        records.append(rec)
-
-    save_shelf_records(records, s_dir, config=cfg)
-    sync_paper_annotations(
-        paper_id,
-        anns,
-        ai_conversation_id=ai_conversation_id or None,
-        shelf_dir=s_dir,
-        write_html=False,
-        config=cfg,
-    )
-    rebuild_fts_index(records, s_dir, config=cfg)
+    default_category = "General" if "General" in cfg.shelf.categories else cfg.shelf.categories[-1]
+    with registration(
+        s_dir, rec, project=discover_project_for_source(source_pdf, s_dir), symlink_path=symlink_path,
+        defaults=heur, default_category=default_category, annotations=annotations,
+        ai_conversation_id=ai_conversation_id, render_markdown=export_review_notes_markdown,
+        staged_page=_staged_page,
+    ) as records:
+        save_shelf_records(records, s_dir, config=cfg)
+        rebuild_fts_index(records, s_dir, config=cfg)
     return rec
 
 
 def check_and_repair_shelf(shelf_dir: Path | None = None, *, config: LitkitConfig | None = None) -> dict[str, Any]:
     cfg = config or load_config()
     s_dir = ensure_shelf_layout(shelf_dir, config=cfg)
-    records = load_shelf_records(s_dir, config=cfg)
-    missing_html: list[str] = []
-    pruned_symlinks: list[str] = []
-    repaired_notes = 0
-
-    for rec in records:
-        hp = s_dir / "html" / f"{rec.paper_id}.html"
-        if not hp.is_file():
-            missing_html.append(rec.paper_id)
-        else:
-            anns, cid = load_existing_shelf_annotations(rec.paper_id, shelf_dir=s_dir, config=cfg)
-            if str(len(anns)) != rec.notes_count:
-                rec.notes_count = str(len(anns))
-                repaired_notes += 1
-            json_p = s_dir / "notes" / f"{rec.paper_id}.json"
-            if anns and not json_p.is_file():
-                sync_paper_annotations(rec.paper_id, anns, ai_conversation_id=cid or None, shelf_dir=s_dir, write_html=False, config=cfg)
-                repaired_notes += 1
-
-        valid_links: list[str] = []
-        for s in parse_semicolon_list(rec.symlinks):
-            lp = Path(s)
-            if lp.is_symlink() and lp.exists() and hp.is_file() and lp.resolve() == hp.resolve():
-                valid_links.append(s)
-            else:
-                pruned_symlinks.append(s)
-        rec.symlinks = ";".join(valid_links)
-
-    save_shelf_records(records, s_dir, config=cfg)
-    rebuild_fts_index(records, s_dir, config=cfg)
-    return {
-        "ok": len(missing_html) == 0,
-        "shelf_dir": str(s_dir),
-        "papers_count": len(records),
-        "missing_html": missing_html,
-        "pruned_symlinks": pruned_symlinks,
-        "repaired_notes": repaired_notes,
-    }
+    with annotation_update(s_dir) as protect:
+        records = load_shelf_records(s_dir, config=cfg)
+        report = repair(s_dir, records, protect, export_review_notes_markdown)
+        save_shelf_records(records, s_dir, config=cfg)
+        rebuild_fts_index(records, s_dir, config=cfg)
+        return report
 
 
 def export_notes_for_target(
@@ -1431,9 +1142,10 @@ def create_shelf_http_server(
             m_notes = re.match(r"^/api/paper/([^/?#]+)/notes$", path)
             if m_notes:
                 pid = m_notes.group(1)
+                doi = next((r.doi for r in load_shelf_records(s_dir) if r.paper_id == pid), "")
                 self._send_json(
                     HTTPStatus.OK,
-                    {"ok": True, "paper_id": pid, "annotations": _load_notes_list_for_paper(pid, s_dir)},
+                    {"ok": True, "paper_id": pid, "annotations": _load_notes_list_for_paper(pid, s_dir, doi)},
                 )
                 return
 
@@ -1463,7 +1175,7 @@ def create_shelf_http_server(
                 if not pid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "paper_id required"})
                     return
-                with lock:
+                with lock, annotation_update(s_dir):
                     recs = load_shelf_records(s_dir, config=cfg)
                     target = next((r for r in recs if r.paper_id == pid), None)
                     if not target:
@@ -1504,7 +1216,7 @@ def create_shelf_http_server(
                         {"ok": False, "error": "No LLM configured or AI metadata extraction failed."},
                     )
                     return
-                with lock:
+                with lock, annotation_update(s_dir):
                     recs = load_shelf_records(s_dir, config=cfg)
                     target = next((r for r in recs if r.paper_id == pid), None)
                     if target:

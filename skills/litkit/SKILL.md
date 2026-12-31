@@ -81,6 +81,7 @@ For a local PDF or JATS file, use absolute paths. `litkit_to_md` with `{"path":"
 | Incremental EN<->ZH Markdown translation | `litkit translate <file.md> [--offline]` | SHA-256 SQLite cache backed by OpenAI-compatible HTTP API. |
 | Local Paper Reading Shelf & FTS5 search | `litkit shelf [--list\|--search Q\|--check]` · MCP: `litkit_shelf_search` | Default directory: `~/PaperLibrary` (`LITKIT_SHELF_DIR`). |
 | Export paper highlights, figure boxes & notes | `litkit notes <paper_id_or_html>` · MCP: `litkit_read_notes` | Returns clean Markdown + structured annotations. |
+| Give another agent one paper's notes | `litkit notes ID --format evidence-v1 --out notes.json`, then `litkit mcp --notes-file notes.json` | Only `litkit_read_notes` is available. Call it with an empty object. |
 | One-shot chain (fetch -> md -> html -> shelf) | `litkit ingest <target> [--until fetch\|md\|html\|shelf] [--no-open]` · MCP: `litkit_ingest` | Stops at `--until`; never auto-spends Ablesci credits. |
 
 For headless CLI runs use `--no-open` on both `to-html` and `ingest`. After `to-md` or `xml-to-md`, run `litkit ingest <original-file> --until shelf --no-translate --no-open --json` before `litkit shelf --search "title words" --json` and `litkit notes <paper_id> --json`. For a separate project catalog see `litkit lib --help` and `litkit lib --lib ./literature init`.

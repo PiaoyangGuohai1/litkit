@@ -59,6 +59,8 @@ litkit doctor --json     # 检查 Python、[pdf] 扩展、下载器、LLM、书�
 与 Docrev 共用书架时，在两个进程中指定同一个 `PAPER_LIBRARY_DIR`。Litkit 优先采用
 `--shelf-dir` 和 `LITKIT_SHELF_DIR`。两个阅读器共用 `INDEX.tsv`、论文 HTML 和批注 JSON。
 用 `litkit notes ID --format evidence-v1 --out notes.json` 导出指定论文的批注、原文定位和 DOI。
+接收方运行 `litkit mcp --notes-file notes.json`，只开放无参数的 `litkit_read_notes`。
+服务在启动时读取一份最多 8 MiB 的普通 JSON 文件，保留导出编号和定位。切换文件时重新启动服务。
 
 ## 常用命令速查
 

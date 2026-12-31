@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,21 +54,29 @@ def _shelf_lock(directory: Path, lock: int):
 
 
 @contextmanager
-def annotation_update(directory: Path, paper_id: str):
-    """Serialize both readers' saves and roll back replaced files on a failed edit."""
-    paths = (*_paths(directory, paper_id), directory / "INDEX.tsv", directory / "INDEX.md")
+def annotation_update(directory: Path, paper_id: str | None = None):
+    """Protect the index and any pages or sidecars replaced during this update."""
     with _shelf_lock(directory, fcntl.LOCK_EX):
-        # All five files are replaced, never edited in place. A hard link keeps
-        # the old inode without copying or hashing large self-contained pages.
         with TemporaryDirectory(dir=directory, prefix=".notes-") as temp:
-            copies = {path: Path(temp) / str(i) for i, path in enumerate(paths)}
-            for path, saved in copies.items():
-                if path.is_symlink() or (path.exists() and not path.is_file()):
-                    raise ValueError("Expected regular shelf files")
-                if path.is_file():
-                    os.link(path, saved)
+            copies = {}
+
+            def protect(*paths: Path) -> None:
+                for path in paths:
+                    if path in copies:
+                        continue
+                    if path.is_symlink() or (path.exists() and not path.is_file()):
+                        raise ValueError("Expected regular shelf files")
+                    # Shelf writers replace files, so a hard link preserves the old inode.
+                    saved = Path(temp) / str(len(copies))
+                    if path.is_file():
+                        os.link(path, saved)
+                    copies[path] = saved
+
+            protect(directory / "INDEX.tsv", directory / "INDEX.md")
+            if paper_id is not None:
+                protect(*_paths(directory, paper_id))
             try:
-                yield
+                yield protect
             except BaseException:
                 for path, saved in copies.items():
                     if saved.exists():
@@ -78,7 +87,7 @@ def annotation_update(directory: Path, paper_id: str):
 
 
 def merge_annotations(
-    directory: Path, paper_id: str, legacy_html_paths: list[Path] | None = None,
+    directory: Path, paper_id: str, legacy_html_paths: list[Path] | None = None, *, doi: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
     """Prefer the sidecar for repeated IDs. Older ID-less notes are matched by location and text."""
     html, notes, _ = _paths(directory, paper_id)
@@ -106,11 +115,10 @@ def merge_annotations(
             merged.append(row)
 
     current = None
-    doi = ""
     if html.is_file():
         current = extract_review_html_state(html.read_text(encoding="utf-8"), strict=True)
-        _check_paper(current[0], paper_id)
-        doi = current[0].get("doi", "")
+        _check_paper(current[0], paper_id, doi)
+        doi = doi or current[0].get("doi", "")
     if notes.is_file():
         sidecar, saved = _sidecar(notes, paper_id, doi)
         absorb(sidecar, saved)
@@ -275,22 +283,64 @@ def _annotations(rows: list) -> list[dict]:
     return result
 
 
+def _evidence(data: dict) -> dict[str, Any]:
+    """Project both new and imported exports onto the same portable fields."""
+    for key in ("paper_id", "export_id"):
+        if not re.fullmatch(r"[\w.:-]{1,256}", _text(data.get(key))):
+            raise ValueError("Missing or invalid paper or export ID")
+    doi = data.get("doi")
+    if doi is not None and not re.fullmatch(r"10\.\d{4,9}/\S+", _text(doi)):
+        raise ValueError("Invalid DOI")
+    exported_at = _text(data.get("exported_at"))
+    if datetime.fromisoformat(exported_at).tzinfo is None:
+        raise ValueError("Expected a timestamp with a timezone")
+    return {
+        "format": "litkit.notes/v1",
+        "export_id": data["export_id"],
+        "paper_id": data["paper_id"],
+        "doi": doi,
+        "title": _text(data.get("title")),
+        "exported_at": exported_at,
+        "annotations": _annotations(data.get("annotations")),
+    }
+
+
 def paper_evidence(target: str | Path, directory: Path) -> dict[str, Any]:
     """Return complete notes and locators without shelf paths, AI threads, or source files."""
     meta, rows = _paper_notes(target, directory)
-    paper_id = _text(meta.get("paper_id"))
-    if not re.fullmatch(r"[\w.:-]{1,256}", paper_id):
-        raise ValueError("Missing or invalid paper ID")
     doi = normalize_doi(_text(meta.get("doi") or ""))
-    return {
-        "format": "litkit.notes/v1",
+    return _evidence({
         "export_id": uuid4().hex,
-        "paper_id": paper_id,
+        "paper_id": meta.get("paper_id"),
         "doi": doi if re.fullmatch(r"10\.\d{4,9}/\S+", doi) else None,
-        "title": _text(meta.get("title", "")),
+        "title": meta.get("title", ""),
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "annotations": _annotations(rows),
-    }
+        "annotations": rows,
+    })
+
+
+def read_evidence(path: Path) -> dict[str, Any]:
+    """Load a single portable export once, without looking up a local paper or shelf."""
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return data
+
+    limit = 8 * 1024 * 1024
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Expected a notes file")
+            raw = stream.read(limit + 1)
+    except OSError as exc:
+        raise ValueError("Cannot open the selected notes file") from exc
+    if len(raw) > limit:
+        raise ValueError("Notes export exceeds 8 MiB")
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(data, dict) or data.get("format") != "litkit.notes/v1":
+        raise ValueError("Expected a litkit.notes/v1 export")
+    return _evidence(data)
 
 
 def write_evidence(evidence: dict, target: str | Path, directory: Path, output: str | Path) -> None:
